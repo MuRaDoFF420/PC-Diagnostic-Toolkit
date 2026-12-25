@@ -5,16 +5,54 @@
     return "$(Format-OverviewValue $item.Avg) / $(Format-OverviewValue $item.Max $Unit)"
 }
 
+function Get-StageSource {
+    param($Stage)
+    $engine = Get-SafeProp $Stage 'Engine'
+    if (-not $engine) { return }
+    # Availability in the manifest is not proof that a program measured anything.
+    if ($engine -in 'Prime95','FurMark2','MemtestVulkan','DiskSpd' -and -not (Get-SafeProp $Stage 'ProgramStarted')) { return }
+    switch ($engine) {
+        'Prime95' { if ($Stage.Checks) { 'Prime95' } }
+        'FurMark2' { if ($Stage.Render) { 'FurMark 2' } }
+        'MemtestVulkan' { if ($Stage.Checks) { 'memtest_vulkan' } }
+        'DiskSpd' { if ($Stage.ReadMiBs) { 'DiskSpd' } }
+        'DirectCompute' { if ($Stage.Render -or $Stage.Checks) { 'DirectCompute' } }
+        'CPU' { if ($Stage.Checks) { 'CPU · daxili' } }
+        'RAM' { if ($Stage.Checks) { 'RAM · daxili' } }
+    }
+}
+
+function Get-StageFile {
+    param($Stage, [string]$Folder = '')
+    $file = Get-SafeProp $Stage 'RawFile'
+    if (-not $file -and (Get-SafeProp $Stage 'ReadMiBs')) { $file = 'DiskSpd_Read.xml' }
+    if ($file -cnotmatch '^(?:FurMark2_GPU(?:_(?:720|1080|1440)p)?\.(?:txt|csv)|Prime95_CPU\.txt|MemtestVulkan_VRAM\.txt|DiskSpd_Read\.xml)\z') { return }
+    if ($Folder -and -not [IO.File]::Exists((Join-Path $Folder $file))) { return }
+    return $file
+}
+
 function Get-StageText {
     param($Stage)
     $parts = @((Format-OverviewValue $Stage.ElapsedSeconds ' s'), "$($Stage.SampleCount) ölçmə")
+    $source = Get-StageSource $Stage
+    if ($source) {
+        $version = Get-SafeProp $Stage 'ProgramVersion'
+        $parts += "Mənbə: $source $version".Trim()
+    }
+    $toolIndex = Get-SafeProp $Stage 'GpuToolIndex'
+    if ($null -ne $toolIndex) { $parts += "Proqramda GPU №$toolIndex" }
     if ($Stage.BufferMiB) { $parts += "$($Stage.BufferMiB) MiB" }
     if ($Stage.Checks) { $parts += "$($Stage.Checks) yoxlama" }
     $frames = Get-SafeProp $Stage 'Render'
     if ($frames) {
         $height = Get-SafeProp $Stage 'FrameHeight' 720
-        $parts += "${height}p: $($frames.Frames) kadr / $(Format-OverviewValue $frames.Seconds ' s' '0.######')"
-        $parts += "Orta FPS: $(Format-OverviewValue $frames.AverageFps) · 1% low: $(Format-OverviewValue $frames.Low1Fps ' FPS') · $(Format-OverviewValue $frames.MeanFrameMs ' ms/kadr' '0.##')"
+        if ((Get-SafeProp $Stage 'Engine') -eq 'FurMark2') {
+            $parts += "${height}p: $($frames.Frames) kadr · Vulkan"
+            $parts += "FPS min/orta/maks: $(Format-OverviewValue $frames.MinFps) / $(Format-OverviewValue $frames.AverageFps) / $(Format-OverviewValue $frames.MaxFps)"
+        } else {
+            $parts += "${height}p: $($frames.Frames) kadr / $(Format-OverviewValue $frames.Seconds ' s' '0.######')"
+            $parts += "Orta FPS: $(Format-OverviewValue $frames.AverageFps) · 1% low: $(Format-OverviewValue $frames.Low1Fps ' FPS') · $(Format-OverviewValue $frames.MeanFrameMs ' ms/kadr' '0.##')"
+        }
     }
     if ($Stage.Metrics) {
         foreach ($unit in @('CPU','GPU')) {
@@ -35,6 +73,8 @@ function Get-StageText {
             if (Get-SafeProp $Stage.Metrics $key) { $parts += "$($metric[1]) (orta/maks): $(Format-StagePair $Stage $key $metric[2])" }
         }
     }
+    $note = Get-SafeProp $Stage 'ProgramNote'
+    if ($note -and $note -ne $Stage.Detail) { $parts += $note }
     $parts += $Stage.Detail
     return ($parts -join ' | ')
 }
@@ -51,7 +91,7 @@ function Get-TelemetrySources {
 }
 
 function Build-LoadHtml {
-    param($Test)
+    param($Test, [string]$Folder = '')
     if (-not $Test) { return '' }
     $stages = @(Get-SafeProp $Test 'Stages')
     if (-not $stages.Count -or $null -eq $stages[0]) { return '' }
@@ -59,6 +99,8 @@ function Build-LoadHtml {
     $target = if ($null -ne $Test.AdapterIndex) { "GPU #$($Test.AdapterIndex) · $($Test.AdapterName)" } else { 'Uyğun GPU aşkarlanmadı' }
     $rows = New-Object Text.StringBuilder
     $hasRender = $false
+    $hasFurMark = $false
+    $hasInternal = $false
     $details = ''
     $chart = ''
     foreach ($stage in $stages) {
@@ -68,10 +110,20 @@ function Build-LoadHtml {
         $frames = Get-SafeProp $stage 'Render'
         if ($frames) {
             $hasRender = $true
-            $sub += " · $($frames.Frames) kadr · $(Format-OverviewValue $frames.AverageFps ' FPS') · $(Format-OverviewValue $frames.MeanFrameMs ' ms/kadr' '0.##')"
+            $sub += " · $($frames.Frames) kadr · $(Format-OverviewValue $frames.AverageFps ' FPS')"
+            if ((Get-SafeProp $stage 'Engine') -eq 'FurMark2') {
+                $hasFurMark = $true
+                $sub += " · Min. $(Format-OverviewValue $frames.MinFps) / Maks. $(Format-OverviewValue $frames.MaxFps)"
+            } else {
+                $hasInternal = $true
+                $sub += " · $(Format-OverviewValue $frames.MeanFrameMs ' ms/kadr' '0.##')"
+            }
         }
         $detail = Html-Enc $stage.Detail
-        if ($stage.ReadMiBs) { $detail += " <a class='flink' href='DiskSpd_Read.xml'>XML</a>" }
+        $note = Get-SafeProp $stage 'ProgramNote'
+        if ($note -and $note -ne $stage.Detail) { $detail += ' ' + (Html-Enc $note) }
+        $raw = Get-StageFile $stage $Folder
+        if ($raw) { $detail += " <a class='flink' href='$(Html-Enc $raw)'>$(Html-Enc $raw)</a>" }
         $cool = if ($stage.Name -like 'Cool*') { 'class="cool"' } else { '' }
         [void]$rows.AppendLine(@"
           <tr $cool>
@@ -105,10 +157,17 @@ function Build-LoadHtml {
     }
     if ($hasRender) {
         $sizes = (Get-ReportHeights $Test | ForEach-Object { "$([int]($_ * 16 / 9))×$_" }) -join ', '
-        $engine = if (@($stages | Where-Object { $_.Name -eq 'CPU' -and (Get-SafeProp $_ 'Render') }).Count) {
-            'Bu köhnə ölçmədə CPU kadrları WARP, GPU kadrları DirectCompute ilə hazırlanıb.'
-        } else {
-            'FPS seçilmiş fiziki GPU-da DirectCompute ilə, ekrana çıxarılmadan ölçülür.'
+        $engine = ''
+        if ($hasFurMark) {
+            $engine = 'FurMark 2 üçün Vulkan səhnəsinin minimum, orta və maksimum FPS dəyərləri proqramın yeni CSV faylından oxunub. Canlı FPS yalnız proqramın bildirdiyi intervallarda görünür.'
+        }
+        if ($hasInternal) {
+            $engine += if (@($stages | Where-Object { $_.Name -eq 'CPU' -and (Get-SafeProp $_ 'Render') }).Count) {
+                'Bu köhnə ölçmədə CPU kadrları WARP, GPU kadrları DirectCompute ilə hazırlanıb.'
+            } else {
+                ' DirectCompute səhnəsi seçilmiş fiziki GPU-da ekrana çıxarılmadan ölçülür.'
+            }
+            $engine += ' Daxili sınaqda ilk kadr sayılmır. 1% low ən yavaş 1% kadrın orta vaxtına əsaslanır və ən azı 100 kadr tələb edir.'
         }
     }
     $limits = "CPU $($Test.CpuLimitC) °C · GPU $($Test.GpuLimitC) °C · Hot Spot 100 °C · VRAM 96 °C · RAM 85 °C · Disk 75 °C (oxuma testi 65 °C)"
@@ -122,7 +181,7 @@ function Build-LoadHtml {
       <div class="fold-content">
       <div class="plot-tools"><strong>$(Html-Enc $target)</strong><span>$(Badge $Test.OverallStatus (Get-ShortStatus $Test.OverallStatus))$(Html-Enc $eventNote)</span></div>
       $chart
-      $(if ($hasRender) { "<p class='muted'>Səhnə: $(Html-Enc $sizes). $engine İlk kadr sayılmır. Orta FPS hər sınağın bütün ölçülmüş kadrlarına, qrafikdəki FPS isə ayrı-ayrı intervallara aiddir. 1% low ən yavaş 1% kadrın orta vaxtına əsaslanır və ən azı 100 kadr tələb edir.</p>" })
+      $(if ($hasRender) { "<p class='muted'>Səhnə: $(Html-Enc $sizes). $engine</p>" })
       <div class="tbl-wrap"><table>
         <thead><tr><th>Mərhələ</th><th>CPU</th><th>GPU</th><th>Nəticə</th></tr></thead>
         <tbody>$($rows.ToString())</tbody>

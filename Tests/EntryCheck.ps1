@@ -22,6 +22,8 @@ $listen=[Windows.RoutedEventHandler]{
             $global:EntryResult.Ready=$wnd.IsVisible -and $state.Sample -and -not $state.Saved -and -not $state.JobError
             $global:EntryResult.Plan=$state.UI.Plan.Text
             $global:EntryResult.Mode=$state.Modes[$state.UI.Mode.SelectedIndex]
+            $global:EntryResult.Engine=$state.Engines[$state.UI.Engine.SelectedIndex]
+            $global:EntryResult.Exports=$state.UI.Exports.IsChecked
             $global:EntryResult.Adapter=$state.UI.Adapter.Text
             $global:EntryResult.HasGpu=[bool]$state.Adapter
             $global:EntryResult.Status=$state.UI.Status.Text
@@ -35,7 +37,7 @@ $listen=[Windows.RoutedEventHandler]{
 [Windows.EventManager]::RegisterClassHandler([Windows.Window],[Windows.FrameworkElement]::LoadedEvent,$listen)
 $scriptPath=Join-Path (Split-Path -Parent $PSScriptRoot) 'Diagnostic.ps1'
 if ($Custom) {
-    & $scriptPath -Gui -GuiMode Performance -NoElevate -Resolution All -DurationSeconds 25 -CpuLimitC 88 -GpuLimitC 80 -GpuIndex -1
+    & $scriptPath -Gui -GuiMode Performance -NoElevate -Resolution All -DurationSeconds 25 -CpuLimitC 88 -GpuLimitC 80 -GpuIndex -1 -Engine Programs -SkipToolExports
     $expected = '*720p*1440p*3*25 s*CPU (25 s)*'
     $mode = 'Performance'
 } else {
@@ -48,5 +50,7 @@ if (-not $global:EntryResult.HasGpu) {
     if (-not $Custom) { $mode = 'Inventory' }
 }
 $global:EntryResult | Format-Table -AutoSize
+$engine = if ($Custom) { 'Programs' } else { 'Auto' }
 if (-not $global:EntryResult.Ready -or $global:EntryResult.Plan -notlike $expected -or
+    $global:EntryResult.Engine -ne $engine -or $global:EntryResult.Exports -eq [bool]$Custom -or
     $global:EntryResult.Mode -ne $mode) { throw 'GUI startup failed.' }

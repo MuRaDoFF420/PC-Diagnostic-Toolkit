@@ -73,6 +73,11 @@ function Get-ReportOverview {
     $render = ($mode -in 'ALL','PERFORMANCE','GPU' -and -not $noAdapter) -or $legacyCpu
     $heights = @(if ($render) { Get-ReportHeights $test } else { 0 })
     $multiple = $heights.Count -gt 1
+    $gpuEngines = @($stages | Where-Object { $_.Name -eq 'GPU' -and (Get-SafeProp $_ 'Render') } |
+        ForEach-Object { Get-SafeProp $_ 'Engine' 'DirectCompute' } | Select-Object -Unique)
+    $furmark = $gpuEngines -contains 'FurMark2'
+    $mixed = $furmark -and $gpuEngines.Count -gt 1
+    $prime = @($stages | Where-Object { $_.Name -eq 'CPU' -and (Get-StageSource $_) -eq 'Prime95' }).Count -gt 0
     $subtitle = ''
     $note = ''
     if ($inventory) {
@@ -87,17 +92,28 @@ function Get-ReportOverview {
         $subtitle = "$sizes · $($test.SecondsPerTest) s"
         if ($multiple) { $subtitle = "$sizes · hər ölçü üçün $($test.SecondsPerTest) s" }
         $note = 'FPS daxili sınaq səhnəsində ölçülür. Oyunlarda nəticə fərqli olacaq.'
+        if ($furmark -and -not $mixed) {
+            $columns = @('Orta FPS','Min. FPS','Maks. FPS','Orta yük','Orta temp.','Maks. temp.')
+            $note = 'FurMark 2 · Vulkan. FPS bu sınaq səhnəsinə aiddir. Oyunlarda nəticə fərqli olacaq.'
+        }
+        if ($mixed) {
+            $columns[1] = 'Kadrlar'
+            $note = 'FurMark 2 və DirectCompute fərqli səhnələr ölçür. Nəticələri birbaşa müqayisə etməyin.'
+        }
+        if (-not $gpuEngines.Count -and -not $legacyCpu) { $note = 'GPU sınağında təsdiqlənmiş FPS nəticəsi alınmadı.' }
         if (@($stages | Where-Object { ($_.Name -eq 'GPU' -or ($legacyCpu -and $_.Name -eq 'CPU')) -and
                 $_.ElapsedSeconds -lt ($test.SecondsPerTest - 0.5) }).Count) {
             $subtitle = "$sizes · plan: $($test.SecondsPerTest) s / test"
         }
     } else {
-        $title = if ($monitor) { 'Müşahidə zamanı' } elseif ($cpuTest) { 'CPU · hesablama və sabitlik' } else { 'Test zamanı' }
+        $title = if ($monitor) { 'Müşahidə zamanı' } elseif ($cpuTest) { 'CPU · hesablama və sabitlik' }
+                 elseif ($mode -eq 'DISK') { 'Disk · yalnız oxuma' } else { "$mode sınağı" }
         $columns = @('Orta yük','Orta tezlik','Orta güc','Orta temp.','Maks. temp.')
         $main = if ($cpuTest) { $stages | Where-Object Name -eq 'CPU' | Select-Object -First 1 } else { $stages | Select-Object -First 1 }
         if ($main) { $subtitle = "$(Format-OverviewValue $main.ElapsedSeconds ' s') · $($main.SampleCount) ölçmə" }
         if ($monitor) { $note = 'Əlavə yük yaradılmayıb. FPS yalnız GPU sınağında ölçülür.' }
         if ($noAdapter) { $note = 'Uyğun GPU tapılmadı. Qrafika sınağı buraxıldı.' }
+        if ($prime) { $title = 'CPU · Prime95' }
     }
 
     $cpuName = ($R.Cpu.Name -replace '\((R|TM)\)','' -replace '^\d+(st|nd|rd|th) Gen ','' -replace '\s+',' ').Trim()
@@ -124,6 +140,7 @@ function Get-ReportOverview {
                 "Orta temp.: $(Format-OverviewValue (Get-SafeProp $temp 'Avg') ' °C')"
                 "Maks. temp.: $(Format-OverviewValue (Get-SafeProp $temp 'Max') ' °C')"
             )
+            if ($prime) { $name += ' · Prime95' }
             $cpuSummary = [pscustomobject]@{ Name=$name; Status=(Get-SafeProp $cpu 'Status' 'not_tested'); Values=$values }
             continue
         }
@@ -155,7 +172,12 @@ function Get-ReportOverview {
                 if ($status -eq 'ok' -and $null -eq (Get-SafeProp $frames 'AverageFps')) { $status = 'unknown' }
                 $cells = @(
                     Format-OverviewValue (Get-SafeProp $frames 'AverageFps')
-                    Format-OverviewValue (Get-SafeProp $frames 'Low1Fps')
+                    if ($mixed) { Format-OverviewValue (Get-SafeProp $frames 'Frames') }
+                    elseif ($furmark) {
+                        Format-OverviewValue (Get-SafeProp $frames 'MinFps')
+                        Format-OverviewValue (Get-SafeProp $frames 'MaxFps')
+                    }
+                    else { Format-OverviewValue (Get-SafeProp $frames 'Low1Fps') }
                     Format-OverviewValue $load '%'
                 )
             } else {
@@ -169,6 +191,7 @@ function Get-ReportOverview {
             $cells += Format-OverviewValue (Get-SafeProp $temp 'Avg') ' °C'
             $cells += Format-OverviewValue (Get-SafeProp $temp 'Max') ' °C'
             $label = if ($multiple) { "$device · ${height}p" } else { $device }
+            if ($mixed -and $frames) { $label += " · $(Get-StageSource $stage)" }
             [pscustomobject]@{ Device=$device; Label=$label; Name=$name; Status=$status; Cells=$cells; FrameHeight=if ($render) { $height } else { $null } }
         }
     }
@@ -176,8 +199,17 @@ function Get-ReportOverview {
     $checks = foreach ($stage in $stages) {
         if ($stage.Name -notin 'RAM','VRAM','DISK') { continue }
         $name = if ($stage.Name -eq 'DISK') { 'Oxuma' } else { $stage.Name }
+        $source = Get-StageSource $stage
+        if ($source -in 'memtest_vulkan','DiskSpd') { $name += " · $source" }
         $value = if ($stage.ReadMiBs) { Format-OverviewValue $stage.ReadMiBs ' MiB/s' }
-                 elseif ($stage.BufferMiB) { "$($stage.BufferMiB) MiB" } else { '' }
+                 elseif ($stage.BufferMiB -and $stage.Checks) { "$($stage.BufferMiB) MiB" } else { '' }
+        if ($mode -in 'RAM','VRAM','DISK') {
+            if ($stage.Checks) { $value += " · $($stage.Checks) yoxlama" }
+            if ($stage.ReadIOPS) { $value += " · $(Format-OverviewValue $stage.ReadIOPS ' IOPS')" }
+            $key = switch ($mode) { 'RAM' { 'RamTempC' } 'VRAM' { 'GpuMemoryC' } 'DISK' { 'DiskTempC' } }
+            $peak = Get-SafeProp (Get-SafeProp $stage.Metrics $key) 'Max'
+            if ($null -ne $peak) { $value += " · Maks. $(Format-OverviewValue $peak ' °C')" }
+        }
         [pscustomobject]@{ Name=$name; Value=$value; Status=$stage.Status }
     }
 
@@ -296,7 +328,7 @@ function Get-OverviewText {
 
 function Build-OverviewHtml {
     param($Overview)
-    $short = @{'Orta FPS'='FPS'; '1% low'='1% low'; 'Orta yük'='Yük'; 'Orta temp.'='Orta °C'; 'Maks. temp.'='Pik °C'}
+    $short = @{'Orta FPS'='FPS'; 'Min. FPS'='Min.'; 'Maks. FPS'='Maks.'; 'Kadrlar'='Kadr'; '1% low'='1% low'; 'Orta yük'='Yük'; 'Orta temp.'='Orta °C'; 'Maks. temp.'='Pik °C'}
     $head = foreach ($key in $Overview.Columns) {
         $tip = if ($key -eq '1% low') { " title='Ən yavaş 1% kadrın orta müddətinə görə FPS. Ən azı 100 kadr lazımdır.'" } else { '' }
         if ($Overview.Models) { $tip += " data-compact='$(Html-Enc $short[$key])'" }

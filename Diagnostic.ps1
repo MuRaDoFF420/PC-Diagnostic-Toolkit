@@ -26,6 +26,7 @@ param(
     [switch]$RunAutoDiag,
     [switch]$RunFullDiag,
     [ValidateSet('All','Performance','CPU','GPU','RAM','VRAM','Disk','Monitor')][string]$LoadTest,
+    [Alias('Engine')][ValidateSet('Auto','Programs','BuiltIn')][string]$BenchmarkEngine = 'Auto',
     [ValidateSet('720','720p','1080','1080p','1440','1440p','All')][string]$Resolution = '1080p',
     [Alias('DurationSec')][ValidateRange(10,600)][int]$DurationSeconds = 60,
     [ValidateRange(60,92)][int]$CpuLimitC = 92,
@@ -38,7 +39,7 @@ param(
     [string]$RebuildReport,
     [switch]$VerifySignatures,
     [switch]$Gui,
-    [ValidateSet('GPU','CPU','Performance','All','Monitor','Inventory')][string]$GuiMode = 'GPU',
+    [ValidateSet('GPU','CPU','Performance','All','Monitor','Inventory','VRAM','RAM','Disk')][string]$GuiMode = 'GPU',
     [switch]$CreateShortcut,
     [switch]$Classic,
     [switch]$NoElevate,
@@ -82,10 +83,11 @@ $script:ConfigPath   = Join-Path $script:ToolkitRoot 'Config\tools-manifest.json
 $script:ReportsRoot  = Join-Path $script:ToolkitRoot 'Reports'
 $script:Author       = 'MuRaDoFF_420'
 $script:ToolkitTitle = 'PC Diagnostic Toolkit'
-$script:ToolkitVer   = '2.3.0'
+$script:ToolkitVer   = '2.4.0'
 
 . (Join-Path $script:ToolkitRoot 'Lib\Sensors.ps1')
 . (Join-Path $script:ToolkitRoot 'Lib\LoadTests.ps1')
+. (Join-Path $script:ToolkitRoot 'Lib\Programs.ps1')
 . (Join-Path $script:ToolkitRoot 'Lib\LoadReport.ps1')
 . (Join-Path $script:ToolkitRoot 'Lib\Overview.ps1')
 
@@ -185,11 +187,29 @@ function Get-ToolsManifest {
 
 function Save-ToolsManifest {
     param($Manifest)
-    $json = $Manifest | ConvertTo-Json -Depth 10
-    Write-Utf8BomFile -Path $script:ConfigPath -Content $json
+    # Never truncate the active manifest if the drive is full, write-protected
+    # or removed during the update. A failed replace rolls back the tool too.
+    $temp = Join-Path ([IO.Path]::GetDirectoryName($script:ConfigPath)) ([IO.Path]::GetRandomFileName())
+    try {
+        $json = $Manifest | ConvertTo-Json -Depth 10 -ErrorAction Stop
+        Write-Utf8BomFile -Path $temp -Content $json
+        [IO.File]::Replace($temp,$script:ConfigPath,[NullString]::Value)
+    } finally {
+        if ([IO.File]::Exists($temp)) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 function Resolve-ToolExecutable {
+    param($ToolEntry)
+    $exe = Find-ToolExecutable $ToolEntry
+    if ($exe) { return $exe }
+    # Prefer an installed portable copy. Reuse the matching vendor component
+    # from its original distribution only when no standalone copy is present.
+    $alternative = Get-SafeProp $ToolEntry 'Alternative'
+    if ($alternative) { return Find-ToolExecutable $alternative }
+}
+
+function Find-ToolExecutable {
     param($ToolEntry)
     $folderPath = Join-Path $script:ToolkitRoot $ToolEntry.Folder
     if (-not (Test-Path -LiteralPath $folderPath)) { return $null }
@@ -205,7 +225,7 @@ function Resolve-ToolExecutable {
 
     foreach ($exeName in $candidates) {
         $direct = Join-Path $folderPath $exeName
-        if (Test-Path -LiteralPath $direct) {
+        if (Test-Path -LiteralPath $direct -PathType Leaf) {
             return (Get-Item -LiteralPath $direct)
         }
         if ($exeName -match '[\\/]') { continue }
@@ -229,11 +249,9 @@ function Get-SignatureSummary {
     }
     try {
         $sig = Get-AuthenticodeSignature -LiteralPath $FilePath -ErrorAction Stop
-        $signer = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { 'İmzasız' }
-        $cn = $signer
-        if ($signer -match 'CN=([^,]+)') {
-            $cn = $Matches[1].Trim('"')
-        }
+        $cn = if ($sig.SignerCertificate) {
+            $sig.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+        } else { 'İmzasız' }
         $thumb = if ($sig.SignerCertificate) { $sig.SignerCertificate.Thumbprint } else { '' }
         $statusAz = switch ($sig.Status.ToString()) {
             'Valid'        { 'Etibarlı (Valid)' }
@@ -283,6 +301,9 @@ function Show-SignatureAudit {
         $exe = Resolve-ToolExecutable -ToolEntry $tool
         if ($exe) {
             $sig = Get-SignatureSummary -FilePath $exe.FullName
+            $integrity = if (Get-SafeProp $tool 'Files') {
+                try { Copy-VerifiedProgramFiles $tool; 'Verified' } catch { 'Mismatch' }
+            }
             $ver = try {
                 $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe.FullName)
                 if ($vi.ProductVersion) { $vi.ProductVersion.Trim() } elseif ($vi.FileVersion) { $vi.FileVersion.Trim() } else { $tool.InstalledVersion }
@@ -299,6 +320,7 @@ function Show-SignatureAudit {
                 SignatureStatusAz = $sig.StatusAz
                 Signer           = $sig.Signer
                 IsValid          = $sig.IsValid
+                PackageHash      = $integrity
             }
             $audit += $row
 
@@ -306,7 +328,10 @@ function Show-SignatureAudit {
                 $color = if ($sig.IsValid) { 'Green' } elseif ($sig.Status -eq 'NotSigned') { 'Yellow' } else { 'Red' }
                 Write-Host ("[{0}] {1,-26} | {2,-10} | İmza: " -f $tool.Order, $tool.Name, (Format-Bytes $exe.Length)) -NoNewline
                 Write-Host $sig.StatusAz -ForegroundColor $color -NoNewline
-                Write-Host (" ({0})" -f $sig.Signer) -ForegroundColor DarkGray
+                Write-Host (" ({0})" -f $sig.Signer) -ForegroundColor DarkGray -NoNewline
+                if ($integrity -eq 'Verified') { Write-Host ' · SHA-256 uyğundur' -ForegroundColor Green }
+                elseif ($integrity) { Write-Host ' · SHA-256 uyğunsuzluğu və ya çatışmayan fayl' -ForegroundColor Red }
+                else { Write-Host '' }
             }
         } else {
             $row = [pscustomobject]@{
@@ -320,11 +345,12 @@ function Show-SignatureAudit {
                 SignatureStatusAz = 'Proqram tapılmadı'
                 Signer            = '-'
                 IsValid           = $false
+                PackageHash       = $null
             }
             $audit += $row
             if (-not $ReturnObjectOnly) {
                 Write-Host ("[{0}] {1,-26} | " -f $tool.Order, $tool.Name) -NoNewline
-                Write-Host 'TAPILMADI (Yeniləmə menyusundan yükləyin)' -ForegroundColor Red
+                Write-Host 'Tapılmadı' -ForegroundColor Yellow
             }
         }
     }
@@ -343,16 +369,16 @@ function Start-DiagnosticTool {
         return
     }
 
-    $exe = Resolve-ToolExecutable -ToolEntry $tool
+    $exe = if ($tool.Key -eq 'HWiNFO64') { Find-HwInfoExecutable $tool } else { Resolve-ToolExecutable $tool }
     if (-not $exe) {
-        Write-Host ("[XƏTA] {0} tapılmadı ({1} qovluğu boşdur)." -f $tool.Name, $tool.Folder) -ForegroundColor Red
-        Write-Host 'Əsas menyuda [U] seçərək rəsmi mənbədən yükləyə bilərsiniz.' -ForegroundColor Yellow
+        Write-Host ("{0} tapılmadı. Portativ nüsxə üçün qovluq: {1}" -f $tool.Name, $tool.Folder) -ForegroundColor Yellow
+        Write-Host ("Rəsmi səhifə: {0}" -f $tool.OfficialHomepage) -ForegroundColor Cyan
         return
     }
 
-    $sig = Get-SignatureSummary -FilePath $exe.FullName
-    if ($sig.Status -eq 'HashMismatch') {
-        Write-Host ("[KRİTİK XƏBƏRDARLIQ] {0} faylının rəqəmsal imzası pozulub (HashMismatch)! Başladılmadı." -f $tool.Name) -ForegroundColor Red
+    try { Assert-ToolPublisher $tool $exe.FullName }
+    catch {
+        Write-Host $_.Exception.Message -ForegroundColor Red
         return
     }
 
@@ -440,14 +466,35 @@ function Invoke-CurlDownload {
         [string]$OutFile,
         [string]$UserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
     )
-    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
-    if ($curl) {
-        & curl.exe -4 -fL --retry 3 --connect-timeout 20 --max-time 180 -A $UserAgent -o $OutFile $Url
+    if (([uri]$Url).Scheme -ne 'https') { throw 'Yükləmə üçün HTTPS ünvanı tələb olunur.' }
+    $curl = Join-Path ([Environment]::SystemDirectory) 'curl.exe'
+    if ([IO.File]::Exists($curl)) {
+        & $curl -q -4 -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 20 --max-time 180 -A $UserAgent -o $OutFile $Url
         if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $OutFile) -and (Get-Item -LiteralPath $OutFile).Length -gt 0) {
             return
         }
     }
     Invoke-WebRequest -Uri $Url -OutFile $OutFile -Headers @{ 'User-Agent' = $UserAgent } -UseBasicParsing -TimeoutSec 120
+}
+
+function Resolve-CrystalMarkDownload {
+    param([ValidateSet('CrystalDiskInfo','CrystalDiskMark')][string]$Product, [uri]$Redirect)
+    # The vendor's intermediate page contains a percent-encoded SourceForge
+    # link. Only accept Standard Edition ZIPs for the requested project.
+    if ($Redirect.Scheme -ne 'https') { throw 'CrystalMark: HTTPS ünvanı tələb olunur.' }
+    if ($Redirect.Host -in 'crystalmark.info','www.crystalmark.info' -and $Redirect.Query -match '[?&]url=([^&]+)') {
+        $Redirect = [uri][uri]::UnescapeDataString($Matches[1])
+    }
+    $project = $Product.ToLowerInvariant()
+    $pattern = "^/projects/$project/files/(\d+\.\d+\.\d+[a-z]?)/($Product[0-9_]+[a-z]?\.zip)/download/?$"
+    if ($Redirect.Scheme -ne 'https' -or $Redirect.Host -ne 'sourceforge.net' -or $Redirect.AbsolutePath -cnotmatch $pattern) {
+        throw "$Product üçün rəsmi ZIP ünvanı təsdiqlənmədi."
+    }
+    $version = $Matches[1]
+    $archive = $Matches[2]
+    if ($archive -cne "$Product$($version.Replace('.','_')).zip") { throw 'CrystalMark: arxiv versiyası fərqlidir.' }
+    return @{ Version=$version; Url="https://downloads.sourceforge.net/project/$project/$version/$archive"
+              FileType='zip'; UserAgent='curl/8.0.0'; ExpectedSha256=$null }
 }
 
 function Resolve-OfficialUpdateSource {
@@ -473,16 +520,6 @@ function Resolve-OfficialUpdateSource {
             }
             throw 'AIDA64 rəsmi yükləmə linki tapılmadı.'
         }
-        'WingetManifestSac' {
-            $dirs = Invoke-RestMethod -Uri $ToolEntry.UpdateUrl -Headers $headers -TimeoutSec 20
-            $verObj = $dirs | Where-Object { $_.type -eq 'dir' -and $_.name -match '^\d+(\.\d+)+$' } |
-                Sort-Object { [version]($_.name) } -Descending | Select-Object -First 1
-            if (-not $verObj) { throw 'HWiNFO versiyası tapılmadı.' }
-            $ver = $verObj.name
-            $verShort = $ver -replace '\.', ''
-            $zipUrl = "https://www.sac.sk/download/utildiag/hwi_$verShort.zip"
-            return @{ Version = $ver; Url = $zipUrl; FileType = 'zip'; UserAgent = $headers['User-Agent']; ExpectedSha256 = $null }
-        }
         'CrystalMarkRedirect' {
             $req = [System.Net.HttpWebRequest]::Create($ToolEntry.UpdateUrl)
             $req.Method = 'HEAD'
@@ -490,15 +527,8 @@ function Resolve-OfficialUpdateSource {
             $req.AllowAutoRedirect = $true
             $req.Timeout = 20000
             $resp = $req.GetResponse()
-            $finalUri = $resp.ResponseUri.AbsoluteUri
-            $resp.Close()
-
-            $sfUrl = $finalUri
-            if ($finalUri -match 'url=(https?://[^&]+)') {
-                $sfUrl = [System.Uri]::UnescapeDataString($Matches[1])
-            }
-            $ver = if ($sfUrl -match '/(\d+\.\d+\.\d+[a-z]?)/') { $Matches[1] } else { 'Latest' }
-            return @{ Version = $ver; Url = $sfUrl; FileType = 'zip'; UserAgent = 'curl/8.0.0'; ExpectedSha256 = $null }
+            try { return Resolve-CrystalMarkDownload $ToolEntry.Key $resp.ResponseUri }
+            finally { $resp.Close() }
         }
         'OCBaseDirect' {
             $req = [System.Net.HttpWebRequest]::Create($ToolEntry.UpdateUrl)
@@ -550,22 +580,39 @@ function Resolve-OfficialUpdateSource {
 
 function Update-SingleTool {
     param($ToolEntry, $Manifest)
-    Write-Host ("`n[*] Yoxlanılır: {0} (Cari: v{1})..." -f $ToolEntry.Name, $ToolEntry.InstalledVersion) -ForegroundColor Cyan
+    $ErrorActionPreference = 'Stop'
+    if ($ToolEntry.UpdateSourceType -eq 'VendorPage') {
+        Write-Host ("{0}: rəsmi səhifədən Portable ZIP-i endirib {1} qovluğuna çıxarın: {2}" -f
+            $ToolEntry.Name,$ToolEntry.Folder,$ToolEntry.OfficialHomepage) -ForegroundColor Cyan
+        return
+    }
+    if ($ToolEntry.Key -notin 'AIDA64_Extreme','CrystalDiskInfo','CrystalDiskMark','OCCT_Personal','CPU-Z','GPU-Z' -or
+        $ToolEntry.Folder -ne "Tools\$($ToolEntry.Key)" -or $ToolEntry.ExeX64 -notmatch '^[\w-]+\.exe$') {
+        throw 'Proqram qovluğunun ünvanı düzgün deyil.'
+    }
+    $destDir = Join-Path $script:ToolsRoot $ToolEntry.Key
+    Write-Host ("`n[*] Yoxlanılır: {0}..." -f $ToolEntry.Name) -ForegroundColor Cyan
 
     $info = Resolve-OfficialUpdateSource -ToolEntry $ToolEntry
     Write-Host ("    Rəsmi son versiya: v{0}" -f $info.Version) -ForegroundColor Gray
 
-    $stageRoot = Join-Path $env:TEMP ("PCDiagUpdate_" + [Guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
+    # Stage on the same volume as the portable installation. Directory.Move
+    # publishes the verified download without a half-copied program tree.
+    $stageRoot = Join-Path $script:ToolsRoot ('.update-' + [Guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($stageRoot)
 
     try {
         $extractDir = Join-Path $stageRoot 'extracted'
-        New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+        [void][IO.Directory]::CreateDirectory($extractDir)
 
         if ($info.FileType -eq 'zip') {
             $zipPath = Join-Path $stageRoot ($ToolEntry.Key + '.zip')
             Write-Host ("    Yüklənir: {0}" -f $info.Url) -ForegroundColor DarkGray
             Invoke-CurlDownload -Url $info.Url -OutFile $zipPath -UserAgent $info.UserAgent
+            if ((Get-SafeProp $ToolEntry 'ArchiveUrl') -eq $info.Url -and
+                (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash -ne $ToolEntry.ArchiveSha256) {
+                throw 'ZIP arxivinin SHA-256 dəyəri uyğun gəlmir.'
+            }
             Add-Type -AssemblyName System.IO.Compression.FileSystem
             [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
             Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
@@ -583,43 +630,56 @@ function Update-SingleTool {
             Invoke-WebRequest -Uri $info.Url -Method POST -Body @{ id = $info.FormId; server_id = $srvM.Groups[1].Value } -Headers @{ 'User-Agent' = $info.UserAgent; 'Referer' = $info.Url } -OutFile $exePath -UseBasicParsing -TimeoutSec 120
         }
 
+        $mainExe = Get-Item -LiteralPath (Join-Path $extractDir $ToolEntry.ExeX64) -ErrorAction SilentlyContinue
+        if (-not $mainExe -or $mainExe.PSIsContainer) { throw 'Çıxarılan qovluqda icra faylı (.exe) tapılmadı.' }
         if ($info.ExpectedSha256) {
-            $targetExe = Get-ChildItem -LiteralPath $extractDir -Filter $ToolEntry.ExeX64 -File -Recurse | Select-Object -First 1
-            if ($targetExe) {
-                $actualHash = (Get-FileHash -LiteralPath $targetExe.FullName -Algorithm SHA256).Hash
-                if ($actualHash -ne $info.ExpectedSha256) {
-                    throw "SHA256 uyğunsuzluğu! Gözlənilən: $($info.ExpectedSha256), Alınan: $actualHash"
-                }
-                Write-Host '    SHA256 doğrulandı.' -ForegroundColor Green
+            $actualHash = (Get-FileHash -LiteralPath $mainExe.FullName -Algorithm SHA256).Hash
+            if ($actualHash -ne $info.ExpectedSha256) {
+                throw "SHA256 uyğunsuzluğu! Gözlənilən: $($info.ExpectedSha256), Alınan: $actualHash"
             }
+            Write-Host '    SHA256 doğrulandı.' -ForegroundColor Green
         }
-
-        $mainExe = Get-ChildItem -LiteralPath $extractDir -Filter $ToolEntry.ExeX64 -File -Recurse | Select-Object -First 1
-        if (-not $mainExe) { $mainExe = Get-ChildItem -LiteralPath $extractDir -Filter '*.exe' -File -Recurse | Select-Object -First 1 }
-        if (-not $mainExe) { throw 'Çıxarılan qovluqda icra faylı (.exe) tapılmadı.' }
-
+        foreach ($exeName in @($ToolEntry.ExeX64,$ToolEntry.ExeX86,$ToolEntry.ExeArm64 | Select-Object -Unique)) {
+            if (-not $exeName) { continue }
+            $candidate = Join-Path $extractDir $exeName
+            if ([IO.File]::Exists($candidate)) { Assert-ToolPublisher $ToolEntry $candidate }
+        }
         $sig = Get-SignatureSummary -FilePath $mainExe.FullName
-        if ($sig.Status -eq 'HashMismatch') {
-            throw "Rəqəmsal imza xətası (HashMismatch)! Quraşdırma ləğv edildi."
-        }
         Write-Host ("    Rəqəmsal imza: {0} ({1})" -f $sig.StatusAz, $sig.Signer) -ForegroundColor $(if ($sig.IsValid) { 'Green' } else { 'Yellow' })
 
-        $destDir = Join-Path $script:ToolkitRoot $ToolEntry.Folder
+        $backup = $null
         if (Test-Path -LiteralPath $destDir) {
-            # Preserve existing portable .ini user configs if present
-            Get-ChildItem -LiteralPath $destDir -Filter '*.ini' -File -ErrorAction SilentlyContinue | ForEach-Object {
-                $backupIni = Join-Path $extractDir $_.Name
-                if (-not (Test-Path -LiteralPath $backupIni)) {
-                    Copy-Item -LiteralPath $_.FullName -Destination $backupIni -Force
-                }
+            $old = Get-Item -LiteralPath $destDir -Force
+            if (-not $old.PSIsContainer -or ($old.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'Proqram qovluğu adi qovluq deyil. Dəyişiklik edilmədi.'
             }
-            Remove-Item -LiteralPath $destDir -Recurse -Force
+            Get-ChildItem -LiteralPath $destDir -Filter '*.ini' -File -Force | ForEach-Object {
+                if ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'INI faylı keçiddir. Dəyişiklik edilmədi.' }
+                [IO.File]::Copy($_.FullName,(Join-Path $extractDir $_.Name),$true)
+            }
+            $backups = Join-Path $script:ToolkitRoot 'Backups\Tools'
+            [void][IO.Directory]::CreateDirectory($backups)
+            $backup = Join-Path $backups ($ToolEntry.Key + '_' + (Get-Date -Format 'yyyyMMdd_HHmmss_fff'))
         }
-        New-Item -ItemType Directory -Path $destDir -Force | Out-Null
-        Copy-Item -Path (Join-Path $extractDir '*') -Destination $destDir -Recurse -Force
-
-        $ToolEntry.InstalledVersion = $info.Version
-        Save-ToolsManifest -Manifest $Manifest
+        $previousVersion = $ToolEntry.InstalledVersion
+        $saved = $false
+        $moved = $false
+        try {
+            if ($backup) {
+                [IO.Directory]::Move($destDir,$backup)
+                $saved = $true
+            }
+            [IO.Directory]::Move($extractDir,$destDir)
+            $moved = $true
+            $ToolEntry.InstalledVersion = $info.Version
+            Save-ToolsManifest -Manifest $Manifest
+        } catch {
+            $ToolEntry.InstalledVersion = $previousVersion
+            if ($moved) { [IO.Directory]::Move($destDir,$extractDir) }
+            if ($saved) { [IO.Directory]::Move($backup,$destDir) }
+            throw
+        }
+        if ($saved) { Write-Host "    Əvvəlki proqram və ayarlar: $backup" -ForegroundColor DarkGray }
         Write-Host ("    [OK] {0} v{1} qovluğa yeniləndi." -f $ToolEntry.Name, $info.Version) -ForegroundColor Green
     } finally {
         if (Test-Path -LiteralPath $stageRoot) {
@@ -635,7 +695,7 @@ function Update-ToolkitPrograms {
 
     Write-Host ''
     Write-Host '=== Proqramların Rəsmi Mənbələrdən Yenilənməsi ===' -ForegroundColor Cyan
-    Write-Host 'Qeyd: Bu əməliyyat internet bağlantısı tələb edir. Mövcud portativ .ini ayarları qorunur.' -ForegroundColor DarkGray
+    Write-Host 'İnternet tələb olunur. Əvvəlki qovluqlar Backups\Tools altında saxlanılır. HWiNFO ayrıca endirilir.' -ForegroundColor DarkGray
 
     $targets = @()
     if ($NonInteractive) {
@@ -643,9 +703,10 @@ function Update-ToolkitPrograms {
     } else {
         Write-Host ''
         foreach ($t in $manifest.Tools) {
-            Write-Host ("  [{0}] {1,-26} (Cari: v{2})" -f $t.Order, $t.Name, $t.InstalledVersion)
+            $source = if ($t.UpdateSourceType -eq 'VendorPage') { 'rəsmi səhifə' } else { 'avtomatik' }
+            Write-Host ("  [{0}] {1,-26} ({2})" -f $t.Order, $t.Name, $source)
         }
-        Write-Host '  [A] Hamısını yenilə (1-7)' -ForegroundColor Green
+        Write-Host '  [A] Avtomatik yenilənən proqramların hamısı' -ForegroundColor Green
         Write-Host '  [0] Geri qayıt' -ForegroundColor DarkCyan
         $choice = Read-Host 'Seçiminiz'
         if ($choice -eq '0' -or [string]::IsNullOrWhiteSpace($choice)) { return }
@@ -670,6 +731,7 @@ function Update-ToolkitPrograms {
             Update-SingleTool -ToolEntry $t -Manifest $manifest
         } catch {
             Write-Host ("    [XƏTA] {0} yenilənə bilmədi: {1}" -f $t.Name, $_.Exception.Message) -ForegroundColor Red
+            Write-Host ("    Rəsmi səhifə: {0}" -f $t.OfficialHomepage) -ForegroundColor Cyan
         }
     }
     Write-Host ''
@@ -680,24 +742,13 @@ function Update-ToolkitPrograms {
 
 #region Offline Diagnostics Collector
 
-function Get-ShortPathName {
-    param([string]$Path)
-    try {
-        $fso = New-Object -ComObject Scripting.FileSystemObject
-        if (Test-Path -LiteralPath $Path -PathType Container) {
-            return $fso.GetFolder($Path).ShortPath
-        }
-        return $Path
-    } catch {
-        return $Path
-    }
-}
-
 function Invoke-PortableCliExports {
     param(
         [string]$ReportFolder,
         [string]$ManualFolder,
-        [switch]$Quiet
+        [switch]$Quiet,
+        $Control = $null,
+        [string]$SkipReason = ''
     )
     $manifest = Get-ToolsManifest
     $out = [ordered]@{
@@ -734,8 +785,8 @@ function Invoke-PortableCliExports {
 
     # These portable programs request elevation themselves. Do not trigger an
     # unexpected second UAC prompt after a limited launch or -NoElevate.
-    if ($SkipToolExports -or -not (Test-IsAdmin)) {
-        $reason = if ($SkipToolExports) { 'İxrac söndürülüb' } else { 'İxrac üçün administrator icazəsi tələb olunur' }
+    if ($SkipReason -or $SkipToolExports -or -not (Test-IsAdmin)) {
+        $reason = if ($SkipReason) { $SkipReason } elseif ($SkipToolExports) { 'İxrac söndürülüb' } else { 'İxrac üçün administrator icazəsi tələb olunur' }
         foreach ($item in $out.Values) { $item.Note = $reason }
         if (-not $Quiet) { Write-Host "    [CLI] $reason. Windows sensorları yoxlanılır." -ForegroundColor DarkYellow }
         return [pscustomobject]$out
@@ -745,239 +796,119 @@ function Invoke-PortableCliExports {
     $cpuzTool = $manifest.Tools | Where-Object { $_.Key -eq 'CPU-Z' } | Select-Object -First 1
     $gpuzTool = $manifest.Tools | Where-Object { $_.Key -eq 'GPU-Z' } | Select-Object -First 1
 
-    $cdiExe   = if ($cdiTool)  { Resolve-ToolExecutable -ToolEntry $cdiTool }  else { $null }
-    $cpuzExe  = if ($cpuzTool) { Resolve-ToolExecutable -ToolEntry $cpuzTool } else { $null }
-    $gpuzExe  = if ($gpuzTool) { Resolve-ToolExecutable -ToolEntry $gpuzTool } else { $null }
-
-    if (-not $Quiet) {
-        Write-Host '    [CLI] CrystalDiskInfo + CPU-Z + GPU-Z paralel işə salınır...' -ForegroundColor DarkGray
-    }
-
-    # Prepare CrystalDiskInfo (/CopyExit)
-    $cdiProc = $null
-    $cdiTxt  = $null
-    if ($cdiExe) {
-        $sig = Get-SignatureSummary -FilePath $cdiExe.FullName
-        if ($sig.Status -ne 'HashMismatch') {
-            try {
-                $cdiDir = $cdiExe.DirectoryName
-                $cdiTxt = Join-Path $cdiDir 'DiskInfo.txt'
-                if (Test-Path -LiteralPath $cdiTxt) { throw 'Mövcud DiskInfo.txt faylını qorumaq üçün ixrac buraxıldı.' }
-                $cdiProc = Start-Process -FilePath $cdiExe.FullName -ArgumentList '/CopyExit' -WorkingDirectory $cdiDir -PassThru -WindowStyle Hidden
-            } catch {
-                $out.CrystalDiskInfo.Note = "CrystalDiskInfo başlatma xətası: $($_.Exception.Message)"
+    # Serialize hardware discovery so the tools do not contend for the same
+    # driver or SMBus. Each export has a fresh directory and a separate job.
+    if (-not $Quiet) { Write-Host '    [CLI] CrystalDiskInfo → CPU-Z → GPU-Z' -ForegroundColor DarkGray }
+    try {
+        $rawText = Invoke-InventoryExport $cdiTool $Control
+        if ($rawText -notmatch 'CrystalDiskInfo' -or $rawText -notmatch '(?m)^\s*Model\s*:\s*\S') {
+            throw 'Tanına bilən disk məlumatı yoxdur.'
+        }
+        $sections = [regex]::Split($rawText, '(?m)^-{60,}\r?\n\s*\(\d+\)\s+(.+?)\r?\n-{60,}')
+        for ($i = 1; $i -lt $sections.Count; $i += 2) {
+            $body = $sections[$i + 1]
+            $smartCut = $body.IndexOf('-- IDENTIFY_DEVICE')
+            $infoBlock = if ($smartCut -gt 0) { $body.Substring(0, $smartCut) } else { $body }
+            $fields = @{}
+            foreach ($field in [regex]::Matches($infoBlock,'(?m)^[ \t]*([\w ]+?)[ \t]*:[ \t]*([^\r\n]+)')) {
+                $fields[$field.Groups[1].Value.Trim()] = $field.Groups[2].Value.Trim()
+            }
+            if (-not $fields['Model']) { continue }
+            $nvme = @{}
+            foreach ($row in [regex]::Matches($infoBlock,'(?im)^([0-9a-f]{2})\s+([0-9a-f]{12})\s+([^\r\n]+)')) {
+                $nvme[$row.Groups[3].Value.Trim()] = [Convert]::ToInt64($row.Groups[2].Value,16)
+            }
+            $health = if ($fields['Health Status'] -match '\((\d+)\s*%\)' -and [int]$Matches[1] -le 100) { [int]$Matches[1] }
+            $out.CrystalDiskInfo.Disks += [pscustomobject]@{
+                Model = $fields['Model']; SerialNumber = $fields['Serial Number']; Firmware = $fields['Firmware']
+                TransferMode = $fields['Transfer Mode']
+                PowerOnHours = if ($fields['Power On Hours'] -match '^(\d+)') { [long]$Matches[1] } else { $nvme['Power On Hours'] }
+                PowerOnCount = if ($fields['Power On Count'] -match '^(\d+)') { [long]$Matches[1] } else { $null }
+                HostReads = $fields['Host Reads']; HostWrites = $fields['Host Writes']
+                TemperatureC = if ($fields['Temperature'] -match '^(\d+)\s*°?C') { [int]$Matches[1] } else { $null }
+                HealthPercent = $health; HealthRaw = $fields['Health Status']
+                WearPercent = if ($null -ne $health) { 100 - $health } else { $nvme['Percentage Used'] }
+                CriticalWarning = $nvme['Critical Warning']; UnsafeShutdowns = $nvme['Unsafe Shutdowns']
+                MediaErrors = $nvme['Media and Data Integrity Errors']
+                ErrorLogEntries = $nvme['Number of Error Information Log Entries']
             }
         }
-    }
-
-    # Prepare CPU-Z (-txt=)
-    $cpuzProc       = $null
-    $tmpCpuzDir     = $null
-    $cpuzUsingTemp  = $false
-    $cpuzExpected   = $null
-    if ($cpuzExe) {
-        $sig = Get-SignatureSummary -FilePath $cpuzExe.FullName
-        if ($sig.Status -ne 'HashMismatch') {
-            try {
-                $shortManual = Get-ShortPathName -Path $ManualFolder
-                $workBaseDir = $null
-                if ($shortManual -notmatch '\s') {
-                    $workBaseDir = $shortManual
-                } else {
-                    $tmpCpuzDir = Join-Path ([System.IO.Path]::GetTempPath()) ("cpuz_" + [Guid]::NewGuid().ToString('N'))
-                    New-Item -ItemType Directory -Path $tmpCpuzDir -Force | Out-Null
-                    $shortTmp = Get-ShortPathName -Path $tmpCpuzDir
-                    if ($shortTmp -notmatch '\s') {
-                        $workBaseDir   = $shortTmp
-                        $cpuzUsingTemp = $true
-                    }
-                }
-                if ($workBaseDir) {
-                    $baseOut = Join-Path $workBaseDir 'CPUZ_Report'
-                    $cpuzExpected = if ($cpuzUsingTemp) { Join-Path $tmpCpuzDir 'CPUZ_Report.txt' } else { Join-Path $ManualFolder 'CPUZ_Report.txt' }
-                    $cpuzProc = Start-Process -FilePath $cpuzExe.FullName -ArgumentList @("-txt=$baseOut") -WorkingDirectory $cpuzExe.DirectoryName -PassThru -WindowStyle Hidden
-                } else {
-                    $out.CpuZ.Note = 'Yolda boşluq (8.3 short path aktiv deyil) olduğu üçün CPU-Z -txt buraxıldı'
-                }
-            } catch {
-                $out.CpuZ.Note = "CPU-Z başlatma xətası: $($_.Exception.Message)"
-            }
-        }
-    }
-
-    # Prepare GPU-Z (-dump)
-    $gpuzProc    = $null
-    $gpuzXmlPath = Join-Path $ManualFolder 'GPUZ_Report.xml'
-    if ($gpuzExe) {
-        $sig = Get-SignatureSummary -FilePath $gpuzExe.FullName
-        if ($sig.Status -ne 'HashMismatch') {
-            try {
-                if (Test-Path -LiteralPath $gpuzXmlPath) { Remove-Item -LiteralPath $gpuzXmlPath -Force -ErrorAction SilentlyContinue }
-                $gpuzProc = Start-Process -FilePath $gpuzExe.FullName -ArgumentList @('-dump', "`"$gpuzXmlPath`"") -WorkingDirectory $gpuzExe.DirectoryName -PassThru -WindowStyle Hidden
-            } catch {
-                $out.GpuZ.Note = "GPU-Z başlatma xətası: $($_.Exception.Message)"
-            }
-        }
-    }
-
-    # Wait for all running tools in parallel (up to 35s)
-    $deadline = (Get-Date).AddSeconds(35)
-    $procs = @($cdiProc, $cpuzProc, $gpuzProc) | Where-Object { $null -ne $_ }
-    while ((Get-Date) -lt $deadline) {
-        $stillRunning = @($procs | Where-Object { -not $_.HasExited })
-        if ($stillRunning.Count -eq 0) { break }
-        Start-Sleep -Milliseconds 300
-    }
-    foreach ($pr in $procs) {
-        if (-not $pr.HasExited) {
-            try { $pr.Kill() } catch {}
-        }
-    }
-
-    # Parse 1: CrystalDiskInfo
-    if ($cdiProc) {
-        try {
-            if (-not $cdiProc.HasExited) {
-                $out.CrystalDiskInfo.Note = 'CrystalDiskInfo vaxt aşımına uğradı'
-            } elseif ($cdiTxt -and (Test-Path -LiteralPath $cdiTxt)) {
-                $destCdi = Join-Path $ManualFolder 'CrystalDiskInfo_SMART.txt'
-                Move-Item -LiteralPath $cdiTxt -Destination $destCdi -Force
-                $rawText = [System.IO.File]::ReadAllText($destCdi, [System.Text.Encoding]::UTF8)
-                $out.CrystalDiskInfo.Executed = $true
-                $out.CrystalDiskInfo.RawFile  = 'Manual_Reports/CrystalDiskInfo_SMART.txt'
-                $out.CrystalDiskInfo.Note     = 'DiskInfo64.exe /CopyExit uğurla ixrac edildi'
-
-                $sections = [regex]::Split($rawText, '(?m)^-{60,}\r?\n\s*\(\d+\)\s+(.+?)\r?\n-{60,}')
-                for ($i = 1; $i -lt $sections.Count; $i += 2) {
-                    $hdrName = $sections[$i].Trim()
-                    $body    = if (($i + 1) -lt $sections.Count) { $sections[$i + 1] } else { '' }
-                    $smartCut = $body.IndexOf('-- IDENTIFY_DEVICE')
-                    $infoBlock = if ($smartCut -gt 0) { $body.Substring(0, $smartCut) } else { $body }
-
-                    $model  = if ($infoBlock -match '(?m)^\s*Model\s*:\s*(.+)$') { $Matches[1].Trim() } else { $hdrName }
-                    $serial = if ($infoBlock -match '(?m)^\s*Serial Number\s*:\s*(.+)$') { $Matches[1].Trim() } else { $null }
-                    $fw     = if ($infoBlock -match '(?m)^\s*Firmware\s*:\s*(.+)$') { $Matches[1].Trim() } else { $null }
-                    $xfer   = if ($infoBlock -match '(?m)^\s*Transfer Mode\s*:\s*(.+)$') { $Matches[1].Trim() } else { $null }
-                    $poh    = if ($infoBlock -match '(?m)^\s*Power On Hours\s*:\s*(\d+)') { [int]$Matches[1] } else { $null }
-                    $poc    = if ($infoBlock -match '(?m)^\s*Power On Count\s*:\s*(\d+)') { [int]$Matches[1] } else { $null }
-                    $reads  = if ($infoBlock -match '(?m)^\s*Host Reads\s*:\s*([0-9.,]+\s*[KMGT]?B)') { $Matches[1].Trim() } else { $null }
-                    $writes = if ($infoBlock -match '(?m)^\s*Host Writes\s*:\s*([0-9.,]+\s*[KMGT]?B)') { $Matches[1].Trim() } else { $null }
-                    $tempC  = if ($infoBlock -match '(?m)^\s*Temperature\s*:\s*(\d+)\s*C') { [int]$Matches[1] } else { $null }
-                    $healthPct = if ($infoBlock -match '(?m)^\s*Health Status\s*:\s*.*?\((\d+)\s*%\)') { [int]$Matches[1] } else { $null }
-                    $healthRaw = if ($infoBlock -match '(?m)^\s*Health Status\s*:\s*(.+)$') { $Matches[1].Trim() } else { $null }
-                    $wearPct = if ($null -ne $healthPct) { [Math]::Max(0, 100 - $healthPct) } else { $null }
-
-                    $critWarn = $null; $unsafeShut = $null; $mediaErr = $null; $errEntries = $null
-                    if ($infoBlock -match '(?m)^01\s+([0-9A-Fa-f]{12})\s+Critical Warning') { $critWarn = [Convert]::ToInt64($Matches[1], 16) }
-                    if ($infoBlock -match '(?m)^05\s+([0-9A-Fa-f]{12})\s+Percentage Used' -and $null -eq $wearPct) { $wearPct = [int][Convert]::ToInt64($Matches[1], 16) }
-                    if ($infoBlock -match '(?m)^0C\s+([0-9A-Fa-f]{12})\s+Power On Hours' -and $null -eq $poh) { $poh = [int][Convert]::ToInt64($Matches[1], 16) }
-                    if ($infoBlock -match '(?m)^0D\s+([0-9A-Fa-f]{12})\s+Unsafe Shutdowns') { $unsafeShut = [int][Convert]::ToInt64($Matches[1], 16) }
-                    if ($infoBlock -match '(?m)^0E\s+([0-9A-Fa-f]{12})\s+Media and Data Integrity Errors') { $mediaErr = [int64][Convert]::ToInt64($Matches[1], 16) }
-                    if ($infoBlock -match '(?m)^0F\s+([0-9A-Fa-f]{12})\s+Number of Error Information Log Entries') { $errEntries = [int64][Convert]::ToInt64($Matches[1], 16) }
-
-                    $out.CrystalDiskInfo.Disks += [pscustomobject]@{
-                        Model           = $model
-                        SerialNumber    = $serial
-                        Firmware        = $fw
-                        TransferMode    = $xfer
-                        PowerOnHours    = $poh
-                        PowerOnCount    = $poc
-                        HostReads       = $reads
-                        HostWrites      = $writes
-                        TemperatureC    = $tempC
-                        HealthPercent   = $healthPct
-                        HealthRaw       = $healthRaw
-                        WearPercent     = $wearPct
-                        CriticalWarning = $critWarn
-                        UnsafeShutdowns = $unsafeShut
-                        MediaErrors     = $mediaErr
-                        ErrorLogEntries = $errEntries
-                    }
-                }
-            } else {
-                $out.CrystalDiskInfo.Note = 'DiskInfo.txt yaradılmadı'
-            }
-        } catch {
-            $out.CrystalDiskInfo.Note = "CrystalDiskInfo CLI xətası: $($_.Exception.Message)"
-        }
+        if (-not $out.CrystalDiskInfo.Disks.Count) { throw 'Disk bölməsi oxunmadı.' }
+        Write-Utf8BomFile (Join-Path $ManualFolder 'CrystalDiskInfo_SMART.txt') $rawText
+        $out.CrystalDiskInfo.Executed = $true
+        $out.CrystalDiskInfo.RawFile = 'Manual_Reports/CrystalDiskInfo_SMART.txt'
+        $out.CrystalDiskInfo.Note = "SMART məlumatı oxundu: $($out.CrystalDiskInfo.Disks.Count) disk."
+    } catch [OperationCanceledException] {
+        $out.CrystalDiskInfo.Note = 'İxrac dayandırıldı.'
+    } catch {
+        $out.CrystalDiskInfo.Note = "CrystalDiskInfo: $($_.Exception.Message)"
     }
 
     # Parse 2: CPU-Z
     try {
-        $txtPath = Join-Path $ManualFolder 'CPUZ_Report.txt'
-        if ($cpuzUsingTemp -and $cpuzExpected -and (Test-Path -LiteralPath $cpuzExpected)) {
-            Move-Item -LiteralPath $cpuzExpected -Destination $txtPath -Force
+        $cpuzRaw = Invoke-InventoryExport $cpuzTool $Control
+        if ($cpuzRaw -notmatch 'CPU-Z' -or $cpuzRaw -notmatch '(?m)^\s*(?:Specification|Codename|Processor name|Name)\s+\S') {
+            throw 'Prosessor məlumatı oxunmadı.'
         }
-        if (Test-Path -LiteralPath $txtPath) {
-            $out.CpuZ.Executed = $true
-            $out.CpuZ.TxtFile  = 'Manual_Reports/CPUZ_Report.txt'
-            $out.CpuZ.Note     = 'cpuz_x64.exe -txt (ghost mode) uğurla ixrac edildi'
-            $cpuzRaw = Get-Content -LiteralPath $txtPath -Raw -Encoding Default
-
-            if ($cpuzRaw -match '(?m)^\s*Codename\s+(.+)$') { $out.CpuZ.Codename = $Matches[1].Trim() }
-            if ($cpuzRaw -match '(?m)^\s*Technology\s+(.+)$') { $out.CpuZ.Technology = $Matches[1].Trim() }
-            if ($cpuzRaw -match '(?m)^\s*TDP Limit\s+([0-9.]+)\s*W') { $out.CpuZ.TdpWatts = [double]$Matches[1] }
-            $pCores = if ($cpuzRaw -match 'P-Cores,\s*(\d+)\s*cores') { [int]$Matches[1] } else { $null }
-            $eCores = if ($cpuzRaw -match 'E-Cores,\s*(\d+)\s*cores') { [int]$Matches[1] } else { $null }
-            if ($null -ne $pCores -and $null -ne $eCores) { $out.CpuZ.HybridLayout = "$($pCores)P + $($eCores)E" }
-            if ($cpuzRaw -match '(?m)Temperature 0\s+([0-9.]+)\s+degC.*?\(Package\)') { $out.CpuZ.PackageTempC = [double]$Matches[1] }
-            if ($cpuzRaw -match '(?m)Temperature \d+\s+([0-9.]+)\s+degC.*?\(P-Cores \(Max\)\)') { $out.CpuZ.CoreMaxTempC = [double]$Matches[1] }
-            if ($cpuzRaw -match '(?m)Power 00\s+([0-9.]+)\s+W\s+\(Package\)') { $out.CpuZ.PackagePowerW = [double]$Matches[1] }
-            if ($cpuzRaw -match '(?m)^Southbridge\s+(.+)$') { $out.CpuZ.Chipset = $Matches[1].Trim() }
-            if ($cpuzRaw -match '(?m)^Memory Type\s+(.+)$') { $out.CpuZ.MemoryType = $Matches[1].Trim() }
-            if ($cpuzRaw -match '(?m)^Channels\s+(.+)$') { $out.CpuZ.Channels = $Matches[1].Trim() }
-            if ($cpuzRaw -match '(?m)^Memory Frequency\s+([0-9.]+)\s+MHz') { $out.CpuZ.DramFreqMHz = [double]$Matches[1] }
-        }
+        if ($cpuzRaw -match '(?m)^\s*Codename\s+(.+)$') { $out.CpuZ.Codename = $Matches[1].Trim() }
+        if ($cpuzRaw -match '(?m)^\s*Technology\s+(.+)$') { $out.CpuZ.Technology = $Matches[1].Trim() }
+        if ($cpuzRaw -match '(?m)^\s*TDP Limit\s+([0-9.]+)\s*W') { $out.CpuZ.TdpWatts = [double]$Matches[1] }
+        $pCores = if ($cpuzRaw -match 'P-Cores,\s*(\d+)\s*cores') { [int]$Matches[1] }
+        $eCores = if ($cpuzRaw -match 'E-Cores,\s*(\d+)\s*cores') { [int]$Matches[1] }
+        if ($null -ne $pCores -and $null -ne $eCores) { $out.CpuZ.HybridLayout = "$($pCores)P + $($eCores)E" }
+        if ($cpuzRaw -match '(?m)Temperature 0\s+([0-9.]+)\s+degC.*?\(Package\)') { $out.CpuZ.PackageTempC = [double]$Matches[1] }
+        if ($cpuzRaw -match '(?m)Temperature \d+\s+([0-9.]+)\s+degC.*?\(P-Cores \(Max\)\)') { $out.CpuZ.CoreMaxTempC = [double]$Matches[1] }
+        if ($cpuzRaw -match '(?m)Power 00\s+([0-9.]+)\s+W\s+\(Package\)') { $out.CpuZ.PackagePowerW = [double]$Matches[1] }
+        if ($cpuzRaw -match '(?m)^\s*Southbridge\s+(.+)$') { $out.CpuZ.Chipset = $Matches[1].Trim() }
+        if ($cpuzRaw -match '(?m)^\s*Memory Type\s+(.+)$') { $out.CpuZ.MemoryType = $Matches[1].Trim() }
+        if ($cpuzRaw -match '(?m)^\s*Channels\s+(.+)$') { $out.CpuZ.Channels = $Matches[1].Trim() }
+        if ($cpuzRaw -match '(?m)^\s*Memory Frequency\s+([0-9.]+)\s+MHz') { $out.CpuZ.DramFreqMHz = [double]$Matches[1] }
+        Write-Utf8BomFile (Join-Path $ManualFolder 'CPUZ_Report.txt') $cpuzRaw
+        $out.CpuZ.Executed = $true
+        $out.CpuZ.TxtFile = 'Manual_Reports/CPUZ_Report.txt'
+        $out.CpuZ.Note = 'Prosessor məlumatı oxundu.'
+    } catch [OperationCanceledException] {
+        $out.CpuZ.Note = 'İxrac dayandırıldı.'
     } catch {
-        $out.CpuZ.Note = "CPU-Z CLI xətası: $($_.Exception.Message)"
-    } finally {
-        if ($tmpCpuzDir -and (Test-Path -LiteralPath $tmpCpuzDir)) {
-            Remove-Item -LiteralPath $tmpCpuzDir -Recurse -Force -ErrorAction SilentlyContinue
-        }
+        $out.CpuZ.Note = "CPU-Z: $($_.Exception.Message)"
     }
 
     # Parse 3: GPU-Z (-dump)
-    if ($gpuzProc) {
-        try {
-            if (Test-Path -LiteralPath $gpuzXmlPath) {
-                [xml]$gxml = Get-Content -LiteralPath $gpuzXmlPath -Encoding Default -ErrorAction Stop
-                $out.GpuZ.Executed = $true
-                $out.GpuZ.XmlFile  = 'Manual_Reports/GPUZ_Report.xml'
-                $out.GpuZ.Note     = 'GPU-Z.exe -dump uğurla ixrac edildi'
-
-                foreach ($card in @($gxml.gpuz_dump.card)) {
-                    $procStr = if ($card.processsize -match '^\d+$') { "$($card.processsize) nm" } else { 'Naməlum' }
-                    $out.GpuZ.Cards += [pscustomobject]@{
-                        CardName      = Safe-Val $card.cardname
-                        Vendor        = Safe-Val $card.vendor
-                        GpuChip       = Safe-Val $card.gpuname
-                        ProcessNm     = $procStr
-                        BiosVersion   = Safe-Val $card.biosversion
-                        BusInterface  = Safe-Val $card.businterface
-                        DirectX       = Safe-Val $card.directxsupport
-                        MemType       = Safe-Val $card.memtype
-                        MemVendor     = Safe-Val $card.memvendor
-                        MemBusWidth   = if ($card.membuswidth -match '^\d+$') { "$($card.membuswidth)-bit" } else { 'Naməlum' }
-                        MemSizeMB     = if ($card.memsize -match '^\d+$') { [int]$card.memsize } else { $null }
-                        MemBandwidth  = if ($card.membandwidth -match '^[0-9.]+$') { "$($card.membandwidth) GB/s" } else { 'Naməlum' }
-                        UnifiedShaders= Safe-Val $card.numshadersunified
-                        Rops          = Safe-Val $card.numrops
-                        Tmus          = Safe-Val $card.numtmus
-                        ClockBaseMHz  = Safe-Val $card.clockgpudefault
-                        ClockBoostMHz = Safe-Val $card.clockgpuboostdefault
-                        DriverVersion = Safe-Val $card.driverversion
-                        DriverDate    = Safe-Val $card.driverdate
-                        ResizableBar  = Safe-Val $card.resizablebar
-                        Cuda          = ($card.cuda -eq '1')
-                        Dxr           = ($card.dxr -eq '1')
-                    }
-                }
-            } else {
-                $out.GpuZ.Note = 'GPUZ_Report.xml yaradılmadı'
+    try {
+        $xml = Invoke-InventoryExport $gpuzTool $Control
+        if ($xml -match '<!DOCTYPE') { throw 'Dəstəklənməyən XML.' }
+        $gxml = [Xml.XmlDocument]::new()
+        $gxml.XmlResolver = $null
+        $gxml.LoadXml($xml)
+        foreach ($node in $gxml.SelectNodes('/gpuz_dump/card')) {
+            $card = @{}
+            foreach ($field in $node.ChildNodes) { $card[$field.LocalName] = $field.InnerText.Trim() }
+            if (-not $card['cardname']) { continue }
+            $out.GpuZ.Cards += [pscustomobject]@{
+                CardName = $card['cardname']; Vendor = Safe-Val $card['vendor']; GpuChip = Safe-Val $card['gpuname']
+                ProcessNm = if ($card['processsize'] -match '^\d+$') { "$($card['processsize']) nm" } else { 'Naməlum' }
+                BiosVersion = Safe-Val $card['biosversion']; BusInterface = Safe-Val $card['businterface']
+                DirectX = Safe-Val $card['directxsupport']; MemType = Safe-Val $card['memtype']; MemVendor = Safe-Val $card['memvendor']
+                MemBusWidth = if ($card['membuswidth'] -match '^\d+$') { "$($card['membuswidth'])-bit" } else { 'Naməlum' }
+                MemSizeMB = if ($card['memsize'] -match '^\d+$') { [int]$card['memsize'] } else { $null }
+                MemBandwidth = if ($card['membandwidth'] -match '^[0-9.]+$') { "$($card['membandwidth']) GB/s" } else { 'Naməlum' }
+                UnifiedShaders = Safe-Val $card['numshadersunified']; Rops = Safe-Val $card['numrops']; Tmus = Safe-Val $card['numtmus']
+                ClockBaseMHz = Safe-Val $card['clockgpudefault']; ClockBoostMHz = Safe-Val $card['clockgpuboostdefault']
+                DriverVersion = Safe-Val $card['driverversion']; DriverDate = Safe-Val $card['driverdate']
+                ResizableBar = Safe-Val $card['resizablebar']
+                Cuda = if ($card['cuda'] -in '0','1') { $card['cuda'] -eq '1' } else { $null }
+                Dxr = if ($card['dxr'] -in '0','1') { $card['dxr'] -eq '1' } else { $null }
             }
-        } catch {
-            $out.GpuZ.Note = "GPU-Z XML xətası: $($_.Exception.Message)"
         }
+        if (-not $out.GpuZ.Cards.Count) { throw 'XML-də GPU tapılmadı.' }
+        Write-Utf8BomFile (Join-Path $ManualFolder 'GPUZ_Report.xml') $xml
+        $out.GpuZ.Executed = $true
+        $out.GpuZ.XmlFile = 'Manual_Reports/GPUZ_Report.xml'
+        $out.GpuZ.Note = "GPU məlumatı oxundu: $($out.GpuZ.Cards.Count) adapter."
+    } catch [OperationCanceledException] {
+        $out.GpuZ.Note = 'İxrac dayandırıldı.'
+    } catch {
+        $out.GpuZ.Note = "GPU-Z: $($_.Exception.Message)"
     }
 
     return [pscustomobject]$out
@@ -1357,16 +1288,18 @@ function Invoke-FullDiagnostics {
     # Monitoring and the GUI's CPU/GPU tests can begin immediately. The
     # full suite still checks disk health before it may start a read test.
     $earlyResult = $null
-    if ($Plan -and ($Plan.Mode -eq 'MONITOR' -or ($Control -and $Plan.Mode -in 'PERFORMANCE','CPU','GPU'))) {
+    if ($Plan -and ($Plan.Mode -eq 'MONITOR' -or ($Control -and $Plan.Mode -in 'PERFORMANCE','CPU','GPU','VRAM','RAM'))) {
         $earlyContext = if ($PreparedContext) { $PreparedContext } else { New-SensorContext $Plan.AdapterIndex }
         $earlyResult = Invoke-LoadSuite -Plan $Plan -Folder $reportDir -Context $earlyContext -DiskSafe $false -Quiet:$Quiet -Control $Control
     }
     $finalizing = $null -ne $earlyResult
-    Send-DiagnosticProgress $Control 'Sistem və BIOS yoxlanılır' $finalizing
-
     # 0. Safe Portable CLI Exports (CrystalDiskInfo /CopyExit, CPU-Z -txt, GPU-Z -dump)
     if (-not $Quiet) { Write-Host '[0/9] Portativ ixraclar yoxlanılır (CrystalDiskInfo, CPU-Z, GPU-Z)...' -ForegroundColor Gray }
-    $cliExports = Invoke-PortableCliExports -ReportFolder $reportDir -ManualFolder $manualDir -Quiet:$Quiet
+    $skipReason = if ($Plan -and $Plan.Mode -eq 'MONITOR') { 'Yalnız müşahidə' }
+                  elseif ($Control -and $Control.Cancel) { 'İstifadəçi dayandırdı' }
+                  elseif ($earlyResult -and @($earlyResult.Stages | Where-Object Halt).Count) { 'Yük sınağı dayandırıldı' }
+    $cliExports = Invoke-PortableCliExports -ReportFolder $reportDir -ManualFolder $manualDir -Quiet:$Quiet -Control $Control -SkipReason $skipReason
+    Send-DiagnosticProgress $Control 'Sistem və BIOS yoxlanılır' $finalizing
 
     # 1. System & BIOS
     if (-not $Quiet) { Write-Host '[1/9] Sistem, ana plata və BIOS yoxlanılır...' -ForegroundColor Gray }
@@ -2332,13 +2265,13 @@ function Write-DiagnosticOutputs {
     Write-Utf8BomFile -Path $txtPath -Content (Get-OverviewText $ReportData $overview)
 
     # 4. Modern Dark-Mode Responsive HTML Dashboard
-    $html = Build-DiagnosticHtml -R $ReportData -Overview $overview
+    $html = Build-DiagnosticHtml -R $ReportData -Overview $overview -Folder $ReportFolder
     $htmlPath = Join-Path $ReportFolder 'Diagnostic_Report.html'
     Write-Utf8BomFile -Path $htmlPath -Content $html
 }
 
 function Build-DiagnosticHtml {
-    param($R, $Overview = (Get-ReportOverview $R))
+    param($R, $Overview = (Get-ReportOverview $R), [string]$Folder = '')
 
     function Badge($status, $label) {
         $cls = switch ($status) { 'ok' { 'b-ok' } 'warn' { 'b-warn' } 'crit' { 'b-crit' } 'not_tested' { 'b-nt' } default { 'b-unk' } }
@@ -2349,7 +2282,7 @@ function Build-DiagnosticHtml {
         return "<div class='kv'><span class='k'>" + (Html-Enc $k) + "</span><span class='v'>" + (Html-Enc $v) + "</span></div>"
     }
 
-    # Tool status chips (CPU-Z, GPU-Z, CrystalDiskInfo, nvidia-smi, Battery)
+    # Only programs that actually produced readings get an active badge.
     $cliExp = Get-SafeProp $R 'CliExports'
     $cpuzOk = ($cliExp -and (Get-SafeProp $cliExp 'CpuZ') -and $cliExp.CpuZ.Executed)
     $gpuzOk = ($cliExp -and (Get-SafeProp $cliExp 'GpuZ') -and $cliExp.GpuZ.Executed)
@@ -2357,13 +2290,34 @@ function Build-DiagnosticHtml {
     $nvOk   = ($R.NvidiaSmi -and $R.NvidiaSmi.Available)
 
     $srcChips = @(
-        $(if ($cpuzOk) { "<span class='src-chip on'>CPU-Z</span>" } else { "<span class='src-chip'>CPU-Z</span>" }),
-        $(if ($gpuzOk) { "<span class='src-chip on'>GPU-Z</span>" } else { "<span class='src-chip'>GPU-Z</span>" }),
-        $(if ($cdiOk)  { "<span class='src-chip on'>CrystalDiskInfo</span>" } else { "<span class='src-chip'>CrystalDiskInfo</span>" }),
-        $(if ($nvOk)   { "<span class='src-chip on'>nvidia-smi</span>" } else { "" }),
+        if ($cpuzOk) { "<span class='src-chip on'>CPU-Z</span>" }
+        if ($gpuzOk) { "<span class='src-chip on'>GPU-Z</span>" }
+        if ($cdiOk)  { "<span class='src-chip on'>CrystalDiskInfo</span>" }
+        if ($nvOk)   { "<span class='src-chip on'>nvidia-smi</span>" }
         "<span class='src-chip on'>Windows WMI</span>"
-    ) | Where-Object { $_ -ne '' }
+    )
+    $test = Get-SafeProp $R 'StressTests'
+    $usedSources = @(Get-SafeProp $test 'Stages' | ForEach-Object { Get-StageSource $_ } | Select-Object -Unique)
+    if (@(Get-SafeProp $test 'Samples' | Where-Object { $_ -and ((Get-SafeProp $_ 'CpuSource') -eq 'HWiNFO' -or (Get-SafeProp $_ 'GpuSource') -eq 'HWiNFO') } | Select-Object -First 1).Count) {
+        $usedSources += 'HWiNFO'
+    }
+    foreach ($source in $usedSources) { $srcChips += "<span class='src-chip on'>$(Html-Enc $source)</span>" }
     $srcChipsHtml = $srcChips -join ' '
+    $exportNotes = Get-SafeProp (Get-SafeProp $R 'Conclusion') 'CliExportsNote'
+    $auditRows = foreach ($tool in (Get-SafeProp $R 'ToolkitTools')) {
+        if (-not $tool) { continue }
+        $integrity = Get-SafeProp $tool 'PackageHash'
+        $check = switch ($integrity) {
+            'Verified' { 'SHA-256 uyğundur' }
+            'Mismatch' { 'SHA-256 uyğun gəlmir və ya fayl çatışmır' }
+            default { Get-SafeProp $tool 'SignatureStatusAz' '—' }
+        }
+        $publisher = Get-SafeProp $tool 'Signer' '—'
+        "<tr><td>$(Html-Enc (Get-SafeProp $tool 'Name'))</td><td>$(Html-Enc (Get-SafeProp $tool 'DetectedVersion' '—'))</td><td>$(Html-Enc $check)</td><td>$(Html-Enc $publisher)</td></tr>"
+    }
+    $auditHtml = if ($auditRows) {
+        "<details class='drive-info'><summary>Paketdəki proqramlar və fayl yoxlaması</summary><div class='tbl-wrap'><table><thead><tr><th>Proqram</th><th>Versiya</th><th>Yoxlama</th><th>İmzalayan</th></tr></thead><tbody>$($auditRows -join '')</tbody></table></div></details>"
+    }
 
     # CPU concise specs (WMI + CPU-Z)
     $cpuCode    = Safe-Val (Get-SafeProp $R.Cpu 'Codename')
@@ -2549,8 +2503,7 @@ function Build-DiagnosticHtml {
     $ramSpecLine = "$($R.Memory.TotalInstalledText) ($($R.Memory.OccupiedSlots)/$(Safe-Val $R.Memory.TotalSlots) slot)"
     if ($ramChanDisp -ne 'Naməlum' -or $ramFreqDisp -ne 'Naməlum') { $ramSpecLine += " • $ramChanDisp @ $ramFreqDisp" }
 
-    $test = Get-SafeProp $R 'StressTests'
-    $loadHtml = Build-LoadHtml $test
+    $loadHtml = Build-LoadHtml $test $Folder
     $deviceHtml = ''
     if (Get-SafeProp $R 'Devices') {
         $deviceRows = foreach ($device in $R.Devices) {
@@ -2575,11 +2528,23 @@ function Build-DiagnosticHtml {
         "<a class='flink' href='Diagnostic_Components.csv' target='_blank'>Diagnostic_Components.csv</a>",
         "<a class='flink' href='Diagnostic_Data.json' target='_blank'>Diagnostic_Data.json</a>"
     )
-    if ($R.Battery.ReportGenerated) { $rawLinks += "<a class='flink' href='Battery_Report.html' target='_blank'>Battery_Report.html</a>" }
+    if ($R.Battery.ReportGenerated -and (-not $Folder -or [IO.File]::Exists((Join-Path $Folder 'Battery_Report.html')))) {
+        $rawLinks += "<a class='flink' href='Battery_Report.html' target='_blank'>Battery_Report.html</a>"
+    }
     if (Get-SafeProp $test 'SampleFile') { $rawLinks += "<a class='flink' href='Diagnostic_Telemetry.csv'>Diagnostic_Telemetry.csv</a>" }
-    if ($cliExp -and (Get-SafeProp $cliExp 'CpuZ') -and $cliExp.CpuZ.TxtFile) { $rawLinks += "<a class='flink' href='$(Html-Enc $cliExp.CpuZ.TxtFile)' target='_blank'>CPUZ_Report.txt</a>" }
-    if ($cliExp -and (Get-SafeProp $cliExp 'GpuZ') -and $cliExp.GpuZ.XmlFile) { $rawLinks += "<a class='flink' href='$(Html-Enc $cliExp.GpuZ.XmlFile)' target='_blank'>GPUZ_Report.xml</a>" }
-    if ($cliExp -and (Get-SafeProp $cliExp 'CrystalDiskInfo') -and $cliExp.CrystalDiskInfo.RawFile) { $rawLinks += "<a class='flink' href='$(Html-Enc $cliExp.CrystalDiskInfo.RawFile)' target='_blank'>CrystalDiskInfo_SMART.txt</a>" }
+    foreach ($filename in @(
+        if ($cpuzOk -and $cliExp.CpuZ.TxtFile -eq 'Manual_Reports/CPUZ_Report.txt') { 'CPUZ_Report.txt' }
+        if ($gpuzOk -and $cliExp.GpuZ.XmlFile -eq 'Manual_Reports/GPUZ_Report.xml') { 'GPUZ_Report.xml' }
+        if ($cdiOk -and $cliExp.CrystalDiskInfo.RawFile -eq 'Manual_Reports/CrystalDiskInfo_SMART.txt') { 'CrystalDiskInfo_SMART.txt' }
+    )) {
+        if ($Folder -and -not [IO.File]::Exists((Join-Path $Folder "Manual_Reports\$filename"))) { continue }
+        $rawLinks += "<a class='flink' href='Manual_Reports/$filename' target='_blank'>$filename</a>"
+    }
+    foreach ($stage in (Get-SafeProp $test 'Stages')) {
+        if (-not $stage) { continue }
+        $file = Get-StageFile $stage $Folder
+        if ($file) { $rawLinks += "<a class='flink' href='$(Html-Enc $file)'>$(Html-Enc $file)</a>" }
+    }
     $rawLinksHtml = $rawLinks -join ' • '
 
     return @"
@@ -2732,6 +2697,7 @@ function Build-DiagnosticHtml {
     .performance thead { position: absolute; clip-path: inset(50%); height: 1px; width: 1px; overflow: hidden; }
     .performance tr { display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); gap: 7px; padding: 8px 0; border-bottom: 1px solid var(--border); }
     .performance[data-columns="4"] tr { grid-template-columns: repeat(4,minmax(0,1fr)); }
+    .performance[data-columns="6"] tr { grid-template-columns: repeat(3,minmax(0,1fr)); }
     .performance th:first-child { grid-column: 1/-1; width: auto; padding: 0; border: 0; }
     .performance small { display: inline; margin-left: 6px; }
     .performance tr td { text-align: left; padding: 0; border: 0; font-size: .93rem; }
@@ -2770,6 +2736,7 @@ function Build-DiagnosticHtml {
     .models + .performance tr td { font-size: clamp(.66rem,3.18vw,.92rem); padding: 4px 1px; text-align: right; }
     .models + .performance td:before { display: none; }
     .models + .performance td:last-child { padding-right: 0; }
+    .models + .performance strong { white-space: normal; }
   }
   @media print {
     :root { --bg: white; --surface: white; --surface2: white; --border: #bbb; --text: #111; --muted: #444; --accent: #065a8a; }
@@ -2870,6 +2837,8 @@ function Build-DiagnosticHtml {
   </div>
   $deviceHtml
   <div class="src-row"><span class="muted">Mənbələr:</span> $srcChipsHtml</div>
+  $(if ($exportNotes) { "<p class='muted'>$(Html-Enc $exportNotes)</p>" })
+  $auditHtml
   </div>
   </details>
   <details class="fold events">
@@ -3025,10 +2994,11 @@ function Show-MainMenu {
         Write-Host '  [PORTATİV PROQRAMLARI AÇ]' -ForegroundColor Yellow
 
         foreach ($t in $manifest.Tools) {
-            $exe = Resolve-ToolExecutable -ToolEntry $t
+            $exe = if ($t.Key -eq 'HWiNFO64') { Find-HwInfoExecutable $t } else { Resolve-ToolExecutable $t }
             $stText = if ($exe) { 'Hazır' } else { 'Yüklənməyib' }
-            $stCol  = if ($exe) { 'Green' } else { 'Red' }
-            Write-Host ("   [{0}] {1,-28} (v{2,-9}) [" -f $t.Order, $t.Name, $t.InstalledVersion) -NoNewline -ForegroundColor White
+            $stCol  = if ($exe) { 'Green' } else { 'DarkGray' }
+            $ver = if ($exe) { $exe.VersionInfo.ProductVersion } else { '—' }
+            Write-Host ("   [{0}] {1,-28} ({2,-9}) [" -f $t.Order, $t.Name, $ver) -NoNewline -ForegroundColor White
             Write-Host $stText -NoNewline -ForegroundColor $stCol
             Write-Host ']' -ForegroundColor White
         }
@@ -3145,6 +3115,8 @@ if ($Classic) {
     $options = @{
         Resolution = $Resolution
         Mode = $GuiMode
+        Engine = $BenchmarkEngine
+        SkipExports = [bool]$SkipToolExports
         Seconds = if ($PSBoundParameters.ContainsKey('DurationSeconds')) { $DurationSeconds } else { 10 }
         CpuLimit = if ($PSBoundParameters.ContainsKey('CpuLimitC')) { $CpuLimitC } else { 88 }
         GpuLimit = if ($PSBoundParameters.ContainsKey('GpuLimitC')) { $GpuLimitC } else { 80 }

@@ -259,7 +259,7 @@ namespace PCDiag
 
         public int Index;
         public string Name, Luid, PciAddress;
-        public uint Vendor;
+        public uint Vendor, DeviceId;
         public long DedicatedMiB;
         public bool HighPerformance;
         private uint low, high;
@@ -327,7 +327,7 @@ namespace PCDiag
                         Desc d;
                         if (Com.Method<GetDesc1>(pointer, 10)(pointer, out d) < 0 || !Physical(d)) continue;
                         var adapter = new Adapter {
-                            Index = (int)i, Name = d.Name.Trim(), Vendor = d.Vendor,
+                            Index = (int)i, Name = d.Name.Trim(), Vendor = d.Vendor, DeviceId = d.Device,
                             DedicatedMiB = (long)(d.VideoBytes.ToUInt64() >> 20), low = d.Low, high = d.High,
                             Luid = String.Format("luid_0x{0:X8}_0x{1:X8}", d.High, d.Low)
                         };

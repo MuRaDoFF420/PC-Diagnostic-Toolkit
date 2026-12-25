@@ -7,10 +7,12 @@
 [CmdletBinding()]
 param([string]$ReportFolder, [switch]$CheckGpu)
 
-. (Join-Path (Split-Path -Parent $PSScriptRoot) 'Diagnostic.ps1')
+. (Join-Path (Split-Path -Parent $PSScriptRoot) 'Diagnostic.ps1') -BenchmarkEngine BuiltIn -SkipToolExports -NoElevate
 . (Join-Path (Split-Path -Parent $PSScriptRoot) 'Lib\Launcher.ps1')
 $ErrorActionPreference = 'Stop'
 $script:assertions = 0
+function Start-ProgramJob { throw 'External workloads forbidden in regression tests.' }
+function Invoke-FurMarkDiscovery { throw 'External discovery forbidden in regression tests.' }
 function Assert-True {
     param([bool]$Condition, [string]$Label)
     if (-not $Condition) { throw "FAILED: $Label" }
@@ -613,7 +615,7 @@ try {
             param($Plan, $PreparedContext, $Control, [switch]$Quiet)
             $Control.Captured = Invoke-LoadSuite $Plan $tmp $PreparedContext $false -Quiet -Control $Control
         }
-        $request = @{Mode='Performance'; Seconds=10; Resolution='All'; AdapterIndex=1; AdapterLuid='gpu-1'
+        $request = @{Mode='Performance'; Engine='BuiltIn'; Seconds=10; Resolution='All'; AdapterIndex=1; AdapterLuid='gpu-1'
                      CpuLimit=88; GpuLimit=80; Action='Probe'; Confirmed=$false}
         $control = New-LauncherControl
         $script:workers = 0

@@ -1,7 +1,8 @@
 ﻿# Only the diagnostics entry points load the in-memory .NET helpers.
 function Initialize-HardwareLibrary {
     if ('PCDiag.Workload' -as [type]) { return }
-    $sources = @('Hardware.cs', 'StorageProbe.cs', 'Workload.cs', 'DirectCompute.cs', 'NvidiaTelemetry.cs') |
+    $sources = @('Hardware.cs', 'StorageProbe.cs', 'Workload.cs', 'DirectCompute.cs', 'NvidiaTelemetry.cs',
+                 'VulkanInventory.cs', 'ToolProcess.cs') |
         ForEach-Object { Join-Path $PSScriptRoot $_ }
     Add-Type -LiteralPath $sources -ErrorAction Stop
 }

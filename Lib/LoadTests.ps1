@@ -21,13 +21,15 @@ function New-LoadPlan {
         [ValidateRange(55,87)][int]$GpuLimit = 85,
         [ValidateRange(-1,63)][int]$AdapterIndex = -1,
         [switch]$Confirmed,
-        [ValidateSet('720','720p','1080','1080p','1440','1440p','All')][string]$Resolution = '1080p'
+        [ValidateSet('720','720p','1080','1080p','1440','1440p','All')][string]$Resolution = '1080p',
+        [ValidateSet('Auto','Programs','BuiltIn')][string]$Engine = $BenchmarkEngine
     )
     $mode = $Mode.ToUpperInvariant()
     if ($mode -ne 'MONITOR' -and -not $Confirmed) { throw 'Yük testi üçün ayrıca təsdiq tələb olunur (-AcceptStress).' }
     [pscustomobject]@{
         Mode = $mode; Seconds = $Seconds; CpuLimit = $CpuLimit; GpuLimit = $GpuLimit
         AdapterIndex = $AdapterIndex; Confirmed = [bool]$Confirmed
+        Engine = $Engine
         Steps = @(Get-LoadSteps $mode)
         Resolutions = @(if ($mode -in 'ALL','PERFORMANCE','GPU') { Get-RenderHeights $Resolution })
     }
@@ -38,6 +40,7 @@ function New-TestSummary {
     $untested = 'Test edilməyib'
     [pscustomobject][ordered]@{
         Mode = if ($Plan) { $Plan.Mode } else { 'Inventory' }
+        Engine = if ($Plan -and $Plan.Mode -ne 'MONITOR') { $Plan.Engine } else { $null }
         SecondsPerTest = if ($Plan) { $Plan.Seconds } else { 0 }
         Resolutions = @(if ($Plan) { $Plan.Resolutions })
         FpsDevice = if ($Plan -and $Plan.Steps -contains 'GPU') { 'GPU' } else { $null }
@@ -78,6 +81,12 @@ function New-TestStage {
         Status = 'not_tested'; StatusAz = Get-StatusLabelAz 'not_tested'; Detail = ''
         Checks = 0; BufferMiB = 0; ReadMiBs = $null; ReadIOPS = $null
         SampleCount = 0; Metrics = $null; Render = $null; Halt = $false
+        Engine = switch ($Name) {
+            'GPU' { 'DirectCompute' } 'VRAM' { 'DirectCompute' } 'CPU' { 'CPU' }
+            'RAM' { 'RAM' } 'DISK' { 'DiskSpd' }
+        }
+        ProgramStarted = $false; ProgramVersion = $null; ProgramNote = ''; RawFile = $null
+        GpuToolIndex = $null; ExitCode = $null; StopReason = $null
     }
 }
 
@@ -86,11 +95,15 @@ function Get-PlanStages {
     foreach ($name in $Plan.Steps) {
         if ($name -eq 'GPU') {
             foreach ($height in $Plan.Resolutions) {
-                New-TestStage $name $Plan.Seconds $height -Multi:($Plan.Resolutions.Count -gt 1)
+                $stage = New-TestStage $name $Plan.Seconds $height -Multi:($Plan.Resolutions.Count -gt 1)
+                Set-StageEngine $stage $Plan.Engine
+                $stage
             }
         } else {
             $seconds = if ($name -eq 'DISK') { 5 } else { $Plan.Seconds }
-            New-TestStage $name $seconds
+            $stage = New-TestStage $name $seconds
+            Set-StageEngine $stage $Plan.Engine
+            $stage
         }
     }
 }
@@ -165,6 +178,9 @@ function Get-LoadInterlock {
         return @{Status='warn'; Detail="Disk temperaturu $($Sample.DiskTempC) °C-dir. Oxuma testi dayandırıldı."; Halt=$true}
     }
     if ($Before) {
+        if ($Name -eq 'VRAM' -and $null -ne $Before.GpuUsedMiB -and $null -eq $Sample.GpuUsedMiB) {
+            return @{Status='unknown'; Detail='VRAM istifadəsi artıq oxunmur. Yaddaş sınağı dayandırıldı.'; Halt=$true}
+        }
         # Optional thermometers need not exist, but a live reading that was
         # available at the start must not silently disappear during the load.
         foreach ($key in 'CpuTempC','GpuTempC','GpuHotspotC','GpuMemoryC','RamTempC','DiskTempC') {
@@ -227,7 +243,7 @@ function Save-TestSample {
     $Session.Writer.WriteLine((ConvertTo-TelemetryLine $Sample))
     $Session.Samples.Add($Sample)
     if ($Session.Control) {
-        $Session.Control.Events.Enqueue(@{Kind='Reading'; Sample=$Sample; Target=$Stage.TargetSeconds; Title=$Stage.Title})
+        $Session.Control.Events.Enqueue(@{Kind='Reading'; Sample=$Sample; Target=$Stage.TargetSeconds; Title=$Stage.Title; Engine=$Stage.Engine})
     }
     if (-not $Session.Quiet) { Show-CurrentReading $Sample $Stage.TargetSeconds }
 }
@@ -254,10 +270,10 @@ function Complete-TestStage {
     if (-not $Stage.Detail) {
         $m = $Stage.Metrics
         $name = $Stage.Name
-        if ($Stage.SampleCount -lt 2 -or ($name -in 'CPU','RAM','GPU','VRAM' -and $Stage.Checks -lt 1)) {
+        if ($Stage.SampleCount -lt 2 -or ($name -in 'CPU','RAM','GPU','VRAM' -and $Stage.Engine -ne 'FurMark2' -and $Stage.Checks -lt 1)) {
             Set-StageStatus $Stage 'unknown' 'Etibarlı nəticə üçün kifayət qədər ölçmə və ya yoxlama yoxdur.'
         } elseif ($name -eq 'GPU' -and (-not $Stage.Render -or $Stage.Render.Frames -lt 2 -or
-                  $Stage.Render.Seconds -lt ($Stage.TargetSeconds * 0.5))) {
+                  ($Stage.Engine -ne 'FurMark2' -and $Stage.Render.Seconds -lt ($Stage.TargetSeconds * 0.5)))) {
             Set-StageStatus $Stage 'unknown' 'FPS üçün kifayət qədər kadr ölçülmədi. Sensor məlumatları saxlanıldı.'
         } elseif ($name -in 'CPU','GPU' -and ($null -eq $m."${name}LoadPct" -or $m."${name}LoadPct".Count -lt 2)) {
             Set-StageStatus $Stage 'unknown' 'Yük faizi təsdiqlənmədi. Temperatur ölçmələri saxlanıldı.'
@@ -268,6 +284,12 @@ function Complete-TestStage {
             Set-StageStatus $Stage 'warn' 'Temperatur dayandırma həddinə yaxınlaşıb. Soyutmanı yoxlayın.'
         } elseif ($name -in 'BASELINE','MONITOR' -and ($null -eq $m.CpuTempC -or $null -eq $m.GpuTempC)) {
             Set-StageStatus $Stage 'unknown' 'CPU və ya GPU temperaturu tam oxunmadı. Mövcud ölçmələr saxlanıldı.'
+        } elseif ($Stage.Engine -eq 'FurMark2') {
+            Set-StageStatus $Stage 'ok' 'FurMark 2 seçilmiş GPU-da FPS ölçməsini tamamladı.'
+        } elseif ($Stage.Engine -eq 'Prime95') {
+            Set-StageStatus $Stage 'ok' "Prime95: $($Stage.Checks) hesablama yoxlanıldı, xəta qeydə alınmadı."
+        } elseif ($Stage.Engine -eq 'MemtestVulkan') {
+            Set-StageStatus $Stage 'ok' "memtest_vulkan: qeydə alınmış $($Stage.Checks) dövrdə uyğunsuzluq aşkarlanmadı."
         } elseif ($name -in 'CPU','RAM','GPU','VRAM') {
             Set-StageStatus $Stage 'ok' 'Seçilmiş müddət ərzində hesablamalar yoxlanıldı, uyğunsuzluq aşkarlanmadı.'
         } else {
@@ -285,8 +307,10 @@ function Complete-TestStage {
         } elseif ($Stage.Render -and $Stage.Metrics) {
             $load = Get-SafeProp $Stage.Metrics.GpuLoadPct 'Avg'
             $peak = Get-SafeProp $Stage.Metrics.GpuTempC 'Max'
-            Write-Host ("Orta: {0} FPS · 1% low: {1} · Yük: {2} · Maks. temperatur: {3}" -f
-                $Stage.Render.AverageFps, (Format-Measurement $Stage.Render.Low1Fps ' FPS'),
+            $low = if ($Stage.Engine -eq 'FurMark2') { "Min: $($Stage.Render.MinFps) FPS" }
+                   else { '1% low: ' + (Format-Measurement $Stage.Render.Low1Fps ' FPS') }
+            Write-Host ("Orta: {0} FPS · {1} · Yük: {2} · Maks. temperatur: {3}" -f
+                $Stage.Render.AverageFps, $low,
                 (Format-Measurement $load '%'), (Format-Measurement $peak ' °C')) -ForegroundColor Cyan
         }
     }
@@ -396,12 +420,30 @@ function Invoke-ComputeStage {
 
 function Invoke-MeasuredWorkload {
     param($Session, $Stage, $before, $Device)
+    if (-not $Session.Plan.Confirmed -or $Stage.Name -notin $Session.Plan.Steps) { throw 'Sınaq təsdiqlənməyib.' }
     $Stage.BufferMiB = Get-BufferSizeMiB $Stage.Name $Session.Context $before
     if ($Stage.Name -in 'RAM','VRAM' -and $Stage.BufferMiB -lt 16) {
         Set-StageStatus $Stage 'not_tested' 'Təhlükəsiz yoxlama üçün kifayət qədər boş yaddaş yoxdur.'
         return
     }
     if (Test-StopKey $Session.Control) { Set-StageStatus $Stage 'warn' 'İstifadəçi dayandırdı.' -Halt; return }
+    if ($Stage.Engine -in 'FurMark2','Prime95','MemtestVulkan') {
+        Invoke-BenchmarkProgram $Session $Stage $before
+        # Auto may change engines only during preparation, on the same component.
+        # A launched workload is never silently retried or run a second time.
+        $expected = if ($Stage.Name -eq 'CPU') { 'CPU' } else { 'DirectCompute' }
+        if ($Stage.Detail -or $Stage.ProgramStarted -or $Stage.Engine -ne $expected) { return }
+        $ready = Get-LiveSample $Session.Context
+        $block = Get-LoadInterlock $ready $Session.Plan $Stage.Name -Starting -Before $before
+        if ($block) { Set-StageStatus $Stage @block; return }
+        $before = $ready
+        $Stage.BufferMiB = Get-BufferSizeMiB $Stage.Name $Session.Context $before
+        if ($Stage.Name -eq 'VRAM' -and $Stage.BufferMiB -lt 16) {
+            Set-StageStatus $Stage 'not_tested' 'VRAM yoxlaması üçün kifayət qədər boş yaddaş yoxdur.'
+            return
+        }
+        if (Test-StopKey $Session.Control) { Set-StageStatus $Stage 'warn' 'İstifadəçi dayandırdı.' -Halt; return }
+    }
     $worker = New-ComputeWorker $Stage $Device $Session.Control
     try {
         $worker.Start()
@@ -449,12 +491,17 @@ function Invoke-MeasuredWorkload {
 
 function Read-DiskSpdResult {
     param([string]$Xml)
+    if ($Xml -match '<!DOCTYPE') { throw 'DiskSpd XML formatı dəstəklənmir.' }
     $doc = New-Object System.Xml.XmlDocument
     $doc.XmlResolver = $null
     $doc.LoadXml($Xml)
-    $target = $doc.SelectSingleNode('/Results/TimeSpan/Thread/Target')
+    $targets = $doc.SelectNodes('/Results/TimeSpan/Thread/Target')
+    if ($targets.Count -ne 1 -or $doc.SelectNodes('/Results/TimeSpan').Count -ne 1) { throw 'DiskSpd bir oxuma nəticəsi qaytarmalıdır.' }
+    $target = $targets[0]
     $seconds = [double]$doc.SelectSingleNode('/Results/TimeSpan/TestTimeSeconds').InnerText
-    if (-not $target -or $seconds -le 0 -or [long]$target.ReadBytes -le 0 -or [long]$target.WriteBytes -ne 0) {
+    if ([double]::IsNaN($seconds) -or [double]::IsInfinity($seconds) -or $seconds -le 0 -or
+        [long]$target.ReadCount -le 0 -or [long]$target.ReadBytes -ne [long]$target.ReadCount * 256KB -or
+        $target.WriteBytes -notmatch '^0+$' -or [long](Get-SafeProp $target 'WriteCount' 0) -ne 0) {
         throw 'DiskSpd oxuma nəticəsi etibarsızdır.'
     }
     [pscustomobject]@{
@@ -464,64 +511,38 @@ function Read-DiskSpdResult {
     }
 }
 
+function Get-DiskReadTarget {
+    # Only an existing Windows file. No raw device, -c, write mix or user file.
+    @('mshtml.dll','edgehtml.dll','Windows.UI.Xaml.dll') | ForEach-Object {
+        Get-Item -LiteralPath "$env:SystemRoot\System32\$_" -ErrorAction SilentlyContinue
+    } | Where-Object { $_.Length -ge 16MB } | Select-Object -First 1
+}
+
 function Invoke-DiskStage {
     param($Session, $Stage)
     if (-not $Session.DiskSafe) {
         Set-StageStatus $Stage 'not_tested' 'Disk sağlamlığı və ya temperaturu ilə bağlı risk var, yaxud fiziki disk aşkarlanmadı.'
         return
     }
-    $manifest = Get-ToolsManifest
-    $entry = Get-SafeProp $manifest 'TestTools' | Where-Object Key -eq 'DiskSpd' | Select-Object -First 1
-    $exe = if ($entry -and (Get-OSArch) -ne 'x86') { Resolve-ToolExecutable $entry }
-    if (-not $exe) { Set-StageStatus $Stage 'not_tested' 'Uyğun DiskSpd faylı tapılmadı.'; return }
-    $file = $exe.FullName
-    $sig = Get-SignatureSummary $file
-    if (-not $sig.IsValid -or $sig.Signer -notmatch '^Microsoft') {
-        Set-StageStatus $Stage 'not_tested' 'Microsoft imzalı DiskSpd tapılmadı və ya imzası təsdiqlənmədi.'
-        return
-    }
-    # Only an existing Windows file. No raw device, -c, write mix or user file.
-    $target = @('mshtml.dll','edgehtml.dll','Windows.UI.Xaml.dll') | ForEach-Object {
-        Get-Item -LiteralPath "$env:SystemRoot\System32\$_" -ErrorAction SilentlyContinue
-    } | Where-Object { $_.Length -ge 16MB } | Select-Object -First 1
+    $entry = Get-ProgramEntry DiskSpd
+    $reason = Get-ProgramRequirement $entry
+    if ($reason) { Set-StageStatus $Stage 'not_tested' $reason; return }
+    $target = Get-DiskReadTarget
     if (-not $target) { Set-StageStatus $Stage 'not_tested' 'Oxuma testi üçün uyğun Windows faylı tapılmadı.'; return }
     $before = Get-LiveSample $Session.Context
     $block = Get-LoadInterlock $before $Session.Plan 'DISK' -Starting
     if ($block) { Set-StageStatus $Stage @block; return }
     if (Test-StopKey $Session.Control) { Set-StageStatus $Stage 'warn' 'İstifadəçi dayandırdı.' -Halt; return }
-    $p = New-Object Diagnostics.Process
-    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $dir = New-ProgramDirectory
     try {
-        $p.StartInfo.FileName = $file
-        $p.StartInfo.Arguments = '-b256K -o2 -t1 -W0 -C0 -d5 -w0 -Su -Rxml "' + $target.FullName + '"'
-        $p.StartInfo.UseShellExecute = $false
-        $p.StartInfo.CreateNoWindow = $true
-        $p.StartInfo.RedirectStandardOutput = $true
-        $p.StartInfo.RedirectStandardError = $true
-        if (-not $p.Start()) { throw 'DiskSpd başlamadı.' }
-        $stdout = $p.StandardOutput.ReadToEndAsync()
-        $stderr = $p.StandardError.ReadToEndAsync()
-        $next = 0
-        while (-not $p.WaitForExit(100)) {
-            if (Test-StopKey $Session.Control) { Set-StageStatus $Stage 'warn' 'İstifadəçi dayandırdı.' -Halt; return }
-            if ($timer.Elapsed.TotalSeconds -gt 15) { throw 'DiskSpd vaxt həddini keçdi.' }
-            if ($timer.ElapsedMilliseconds -lt $next) { continue }
-            $next = $timer.ElapsedMilliseconds + 1000
-            $s = Get-LiveSample $Session.Context
-            Save-TestSample $Session $Stage $s $timer.Elapsed.TotalSeconds
-            $block = Get-LoadInterlock $s $Session.Plan 'DISK' -Before $before
-            if ($block) { Set-StageStatus $Stage @block; return }
-        }
-        if ($p.ExitCode -ne 0 -or -not $stdout.Wait(500)) { throw "DiskSpd xəta kodu: $($p.ExitCode)" }
-        $result = Read-DiskSpdResult $stdout.Result
-        $Stage.ReadMiBs = $result.MiBs
-        $Stage.ReadIOPS = $result.IOPS
-        Write-Utf8BomFile (Join-Path $Session.Folder 'DiskSpd_Read.xml') $stdout.Result
-        Set-StageStatus $Stage 'ok' "$($result.MiBs) MiB/s · $($result.IOPS) IOPS · Windows diski, 256 KiB, QD2, yalnız oxuma."
+        $file = Copy-InventoryTool $entry $dir
+        $Stage.ProgramVersion = (Get-Item -LiteralPath $file -ErrorAction Stop).VersionInfo.ProductVersion
+        $arguments = '-b256K -o2 -t1 -W0 -C0 -d5 -w0 -Su -Rxml "' + $target.FullName + '"'
+        Invoke-SupervisedProgram $Session $Stage $before $file $arguments $dir $null
+    } catch [OperationCanceledException] {
+        Set-StageStatus $Stage 'warn' 'İstifadəçi dayandırdı.' -Halt
     } finally {
-        try { if (-not $p.HasExited) { $p.Kill() } } catch {}
-        $p.Dispose()
-        $Stage.ElapsedSeconds = [Math]::Round($timer.Elapsed.TotalSeconds, 1)
+        Remove-ProgramDirectory $dir
     }
 }
 
@@ -619,7 +640,17 @@ function Invoke-LoadSuite {
         }
         $start = Get-Date
         $session.Clock.Start()
-        if ($Plan.Mode -ne 'MONITOR') { Add-TestStage $session (New-TestStage 'Baseline' 5) }
+        if ($Plan.Mode -ne 'MONITOR') {
+            if (-not (Test-StopKey $Control)) {
+                $session.SkipReason = [string](Get-RequiredProgramProblem $Plan.Mode $Plan.Engine ([bool]$Context.Adapter) -Verify)
+            } else {
+                $cancel = New-TestStage 'Baseline' 5
+                Set-StageStatus $cancel 'warn' 'İstifadəçi dayandırdı.' -Halt
+                $summary.Stages += $cancel
+                $session.SkipReason = $cancel.Detail
+            }
+            if (-not $session.SkipReason) { Add-TestStage $session (New-TestStage 'Baseline' 5) }
+        }
         foreach ($stage in (Get-PlanStages $Plan)) {
             $name = $stage.Name
             Add-TestStage $session $stage $session.SkipReason
@@ -649,6 +680,10 @@ function Invoke-LoadSuite {
     $states += @($summary.NewEvents | ForEach-Object { $_.Status })
     if ($summary.EventAccessOk -eq $false) { $states += 'unknown' }
     $summary.OverallStatus = Get-WorstStatus $states
+    if ($summary.OverallStatus -eq 'not_tested' -and
+        @($summary.Stages | Where-Object { $_.Name -in $Plan.Steps -and $_.SampleCount -gt 0 }).Count) {
+        $summary.OverallStatus = 'unknown'
+    }
     $summary.OverallStatusAz = Get-StatusLabelAz $summary.OverallStatus
     return $summary
 }
@@ -719,6 +754,8 @@ function Read-LoadPlan {
     if ($Mode -eq 'Monitor') { return (New-LoadPlan @argsPlan) }
     $sample = Get-LiveSample $ctx
     if ($sample.OnAC -ne $true) { Write-Host 'Yük testindən əvvəl şəbəkə adapterini qoşun.' -ForegroundColor Yellow; return }
+    $reason = Get-RequiredProgramProblem $Mode $BenchmarkEngine ([bool]$ctx.Adapter)
+    if ($reason) { Write-Host $reason -ForegroundColor Yellow; return }
     if ($Mode -in 'All','Performance','CPU','RAM' -and $null -eq $sample.CpuTempC) {
         Write-Host 'Canlı temperaturu olmayan komponent yüklənməyəcək. HWiNFO-da Sensors-only → Settings → Shared Memory Support seçə bilərsiniz.' -ForegroundColor Yellow
         $setup = Read-Host 'HWiNFO açmaq üçün H, mövcud sensorlarla davam etmək üçün Enter, ləğv üçün X'
@@ -751,6 +788,9 @@ function Read-LoadPlan {
                  elseif ($Mode -eq 'Disk') { 'Windows diski: 5 s, yalnız oxuma' }
                  else { "$Mode · $seconds s" }
     Write-Host "`n$selection" -ForegroundColor Cyan
+    $preview = [pscustomobject]@{Steps=$steps; Seconds=$seconds; Engine=$BenchmarkEngine; Resolutions=@(Get-RenderHeights $Resolution)}
+    $titles = @(Get-PlanStages $preview | ForEach-Object { $_.Title })
+    Write-Host ($titles -join ' → ') -ForegroundColor Gray
     if ($Mode -in 'All','Performance','GPU' -and $ctx.Adapter) {
         $sizes = @(Get-RenderHeights $Resolution | ForEach-Object { "${_}p" })
         Write-Host "GPU FPS: $($sizes -join ' / ') · hər ölçü üçün ayrıca $seconds s. Oyunlarda nəticələr fərqli olacaq."

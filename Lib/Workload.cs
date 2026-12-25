@@ -38,8 +38,8 @@ namespace PCDiag
         }
     }
 
-    // Every worker lives in the host process. A stalled sensor query, a stopped
-    // pipeline or a closed terminal must never leave an unbounded load running.
+    // Built-in workers live in the host process. ToolProcess enforces the
+    // same heartbeat limit for separately supervised programs.
     public sealed class Workload : IDisposable
     {
         public const int WatchdogMs = 4500;

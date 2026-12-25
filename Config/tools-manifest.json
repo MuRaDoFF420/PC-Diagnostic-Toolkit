@@ -1,7 +1,7 @@
 {
   "ToolkitName": "PC Diagnostic Toolkit",
   "Author": "MuRaDoFF_420",
-  "ManifestVersion": "2.0.0",
+  "ManifestVersion": "2.4.0",
   "TestTools": [
     {
       "Order": "D",
@@ -15,7 +15,78 @@
       "InstalledVersion": "2.3.0",
       "OfficialHomepage": "https://github.com/microsoft/diskspd/releases",
       "ExportNote": "Təsdiqli disk testi: 5 saniyə, 256 KiB, QD2, yalnız oxuma (-w0).",
-      "LicenseNote": "Tools\\DiskSpd\\EULA"
+      "LicenseNote": "Ayrıca nüsxə: Tools\\DiskSpd\\EULA. CrystalDiskMark nüsxəsi: Tools\\CrystalDiskMark\\License\\DiskSpd-LICENSE.txt",
+      "Alternative": {
+        "Folder": "Tools\\CrystalDiskMark\\CdmResource\\DiskSpd",
+        "ExeX64": "DiskSpd64.exe",
+        "ExeX86": "",
+        "ExeArm64": "DiskSpdA64.exe"
+      }
+    },
+    {
+      "Order": "G",
+      "Key": "FurMark2",
+      "Name": "FurMark 2",
+      "Category": "GPU · FPS (Vulkan)",
+      "Folder": "Tools\\FurMark2",
+      "ExeX64": "furmark.exe",
+      "ExeX86": "",
+      "ExeArm64": "",
+      "InstalledVersion": "2.11.0.4",
+      "OfficialHomepage": "https://www.geeks3d.com/furmark/",
+      "LicenseNote": "Tools\\FurMark2\\EULA.txt",
+      "Files": {
+        "furmark.exe": "2A464765143FF2DF577A71EA35304E3525791DBDB92EC4B40230710E73F213AB",
+        "g.dz": "8BAD1A2E1910D8C2E2CCA1DA1DE3C6A4F07246B0DB45A5AB6FBFB8C55A6AA409",
+        "gxc_x64.dll": "785EE61D2FC8CA5603DBEF38A6961C38D8EDA2B3833E22C1C859F69EF74B7247",
+        "gxl_x64.dll": "C8FF7CFB82FD7C16D6EDC5BFC8FFD571BF76CFD77AB2191B408D93722057D4F5",
+        "gpumagick_sdk_x64.dll": "A48B2A4171B8269C24F0F05B83AAAA00624E93A7CFB99C0F529FD972BDEDA0B4",
+        "libs\\lua\\gxl.lua": "0E490D51F094D35A81771F3163B2AFDE0CAD48FA0EBD86E6DBEA7230E036FFB2",
+        "libs\\lua\\imgui_implot.lua": "AC5488476A66825CE2EC7233F1AFE36FA23AF23B681B8796341658B50B69A6D8",
+        "libs\\lua\\imgui.lua": "A9BB8E92E0CEBB6AF49BAA911783F2F17E2E2799ECF95DFC60D6586EA120AF55",
+        "plugins\\libcurl-x64.dll": "F31FA58061E162FF4702B37224404DF210346DF6DFF4A49E92D07B8DD5217334",
+        "plugins\\plugin_gxc_as_x64.dll": "FCBD05980A570B70793D4D0CCD8C33F52B9B718697C7696E4475B72A852102FB",
+        "plugins\\plugin_gxc_gpumon_x64.dll": "83E8A405BA85B0F4C000A608DA14B29B228F4C46BA601270EE041110F74F7950",
+        "plugins\\plugin_gxc_vulkan2_x64.dll": "9B1BA77C5E6E944699AD6D9915FD1AEAAEC57FDA02F9F61A2D13A96F846F5F8E",
+        "settings.lua": "1A6F33AD186B2DD7D077E164A19084FC8C35076B1F4A0DCEC8C32E977BF5A0E2"
+      }
+    },
+    {
+      "Order": "C",
+      "Key": "Prime95",
+      "Name": "Prime95",
+      "Category": "CPU · hesablamaların yoxlanması",
+      "Folder": "Tools\\Prime95",
+      "ExeX64": "prime95.exe",
+      "ExeX86": "",
+      "ExeArm64": "",
+      "InstalledVersion": "30.19 build 20",
+      "OfficialHomepage": "https://www.mersenne.org/download/",
+      "ArchiveUrl": "https://download.mersenne.ca/gimps/v30/30.19/p95v3019b20.win64.zip",
+      "ArchiveSha256": "D9475F2FF3F4A6A701ABC49A86A66126CB48ABD10BDA6FA87039D98FA8756BCA",
+      "LicenseNote": "Tools\\Prime95\\license.txt",
+      "Files": {
+        "prime95.exe": "E28A68AC36DDA0E29CB86D62032D9FFBE37862E926A5E905CD3B20A02CB48289",
+        "libcurl-x64.dll": "CE40AE459704C8C0D7D005C8BE8D280D099E59ACF881DD453C7032323638BDEA",
+        "libgmp-gw1.dll": "817A628A2F8FADC696527D8246D3B1BDE10AA3FC95FD13EBF0F58D9FF68FFDEC",
+        "libhwloc-15.dll": "8DE3DEC1A892D0C4AA5A5985AB2BA7C6346F228D7651E287BEDF3936F0936FB1"
+      }
+    },
+    {
+      "Order": "V",
+      "Key": "MemtestVulkan",
+      "Name": "memtest_vulkan",
+      "Category": "VRAM · Vulkan",
+      "Folder": "Tools\\memtest_vulkan",
+      "ExeX64": "memtest_vulkan.exe",
+      "ExeX86": "",
+      "ExeArm64": "",
+      "InstalledVersion": "0.5.0",
+      "OfficialHomepage": "https://github.com/GpuZelenograd/memtest_vulkan/releases/tag/v0.5.0",
+      "LicenseNote": "zlib · GpuZelenograd",
+      "Files": {
+        "memtest_vulkan.exe": "09E67704210762AE8D8AD70FE6D71275EEFBE815CC2C0658CD5AFC8E231D0DF6"
+      }
     }
   ],
   "Tools": [
@@ -47,8 +118,7 @@
       "ExeArm64": "HWiNFO_ARM64.exe",
       "InstalledVersion": "8.60",
       "OfficialHomepage": "https://www.hwinfo.com/download/",
-      "UpdateSourceType": "WingetManifestSac",
-      "UpdateUrl": "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/r/REALiX/HWiNFO",
+      "UpdateSourceType": "VendorPage",
       "SupportsAutoExport": false,
       "ExportNote": "Canlı ölçmə: Sensors-only → Settings → Shared Memory Support. Sensor pəncərəsini açıq saxlayın.",
       "LicenseNote": "Freeware (Non-Commercial)"
@@ -115,6 +185,9 @@
       "ExeArm64": "cpuz_x64.exe",
       "InstalledVersion": "3.02.1",
       "OfficialHomepage": "https://www.cpuid.com/softwares/cpu-z.html",
+      "ArchiveUrl": "https://download.cpuid.com/cpu-z/cpu-z_3.02.1-en.zip",
+      "ArchiveVersion": "3.02.1",
+      "ArchiveSha256": "EED42DAB7B8BD8A9B27AB7AEDF4AB14D313BD6C9BBEED370B2EB0555B34FAF18",
       "UpdateSourceType": "CPUIDPage",
       "UpdateUrl": "https://www.cpuid.com/softwares/cpu-z.html",
       "SupportsAutoExport": true,
@@ -136,7 +209,13 @@
       "UpdateUrl": "https://www.techpowerup.com/download/techpowerup-gpu-z/",
       "SupportsAutoExport": true,
       "ExportNote": "GPU-Z.exe -dump <fayl.xml> ilə GPU və VRAM xüsusiyyətləri avtomatik ixrac edilir.",
-      "LicenseNote": "Freeware"
+      "LicenseNote": "Freeware",
+      "Alternative": {
+        "Folder": "Tools\\FurMark2\\gpuz",
+        "ExeX64": "gpuz.exe",
+        "ExeX86": "gpuz.exe",
+        "ExeArm64": "gpuz.exe"
+      }
     }
   ]
 }
