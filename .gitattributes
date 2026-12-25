@@ -1,0 +1,8 @@
+*.lnk binary
+*.cmd text eol=crlf
+Diagnostic.ps1 text eol=crlf
+Lib/*.ps1 text eol=lf
+Tests/*.ps1 text eol=lf
+*.cs text eol=lf
+*.xaml text eol=lf
+*.js text eol=lf

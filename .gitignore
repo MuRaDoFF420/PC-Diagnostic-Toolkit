@@ -1,0 +1,8 @@
+# Keep local measurements, backups and packages out of source control.
+/Reports/
+/Backups/
+/Dist/
+# Optional third-party binaries, settings, SMART history and benchmark scores.
+/Tools/
+Thumbs.db
+Desktop.ini
